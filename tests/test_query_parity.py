@@ -54,6 +54,15 @@ FIXTURES = {
         "  - Second Alias\n"
         "---\n# YAML Lists\nbody\n"
     ),
+    "yaml-empty-list-items.md": (
+        "---\n"
+        "tags:\n"
+        "  - empty-before\n"
+        "  - \"\"\n"
+        "  -   \n"
+        "  - empty-after\n"
+        "---\n# Empty YAML list items\nbody\n"
+    ),
 }
 
 
@@ -109,13 +118,18 @@ def main():
         cmp(env, ["props", "nonexistent-key"], fails, n)
         cmp(env, ["props"], fails, n)  # arity: missing key
 
-        # verify block list items are parsed and block scalars / nested maps are not misread as lists
+        # verify block list items (including skipping empty items like - "" and -   )
+        # are parsed and block scalars / nested maps are not misread as lists
         for binpath in (VR, VV):
             n[0] += 1
             r_tags = run(binpath, ["tags"], env)
             out_t = r_tags.stdout.decode()
-            if not all(tok in out_t for tok in ("block-a", "block/b", "block-c")):
+            if not all(tok in out_t for tok in ("block-a", "block/b", "block-c", "empty-before", "empty-after")):
                 fails.append(("block-list-tags", binpath, out_t[:200]))
+            n[0] += 1
+            r_props_tags = run(binpath, ["props", "tags"], env)
+            if "1\tempty-before, empty-after" not in r_props_tags.stdout.decode():
+                fails.append(("empty-list-items-props", binpath, r_props_tags.stdout[:200]))
             n[0] += 1
             r_aliases = run(binpath, ["props", "aliases"], env)
             if "1\tFirst Alias, Second Alias" not in r_aliases.stdout.decode():

@@ -247,15 +247,43 @@ impl AsciiBmh {
     }
 }
 
+fn cmp_best_first(a_score: usize, a_rel: &str, b_score: usize, b_rel: &str) -> std::cmp::Ordering {
+    b_score
+        .cmp(&a_score)
+        .then_with(|| a_rel.len().cmp(&b_rel.len()))
+        .then_with(|| a_rel.cmp(b_rel))
+}
+
+#[derive(Eq, PartialEq)]
+struct SearchHit {
+    score: usize,
+    rel: String,
+    raw: Vec<u8>,
+}
+
+impl Ord for SearchHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Ascending order is best-first, so BinaryHeap (a max-heap) keeps the
+        // WORST candidate on top for O(log k) eviction and into_sorted_vec()
+        // yields winners in best-first order.
+        cmp_best_first(self.score, &self.rel, other.score, &other.rel)
+    }
+}
+
+impl PartialOrd for SearchHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn score_one(
     fp: &Path,
-    file_idx: usize,
     root: &Path,
     path_terms: &[&String],
     body_terms: &[&String],
     bmhs: Option<&[AsciiBmh]>,
     read_buf: &mut Vec<u8>,
-) -> Option<(usize, String, usize)> {
+) -> Option<(usize, String)> {
     use std::io::Read;
     let rel = fp
         .strip_prefix(root)
@@ -296,13 +324,11 @@ fn score_one(
             score += if in_name { 500 } else { 0 } + c;
         }
     }
-    Some((score, rel, file_idx))
+    Some((score, rel))
 }
 
-fn build_snippet(fp: &Path, body_terms: &[&String], w: usize) -> String {
-    let Some(raw) = read_lossy(fp) else {
-        return String::new();
-    };
+fn build_snippet_from_bytes(raw_bytes: &[u8], body_terms: &[&String], w: usize) -> String {
+    let raw = String::from_utf8_lossy(raw_bytes);
     let text = normalize_newlines(&raw);
     let low = text.to_lowercase();
     let mut first_pos: Option<usize> = None;
@@ -320,6 +346,105 @@ fn build_snippet(fp: &Path, body_terms: &[&String], w: usize) -> String {
         .take(w)
         .collect::<String>()
         .replace('\n', " ¶ ")
+}
+
+/// Parallel vault scan returning `(total_hits, top_k_hits_best_first)`.
+/// Each file is read once; when `!files_only && k > 0`, the exact scored bytes
+/// are retained for the bounded top-`k` candidates so snippets and scores can
+/// never disagree under concurrent edits (e.g. an Obsidian save).
+fn search_files(
+    root: &Path,
+    files: &[PathBuf],
+    path_terms: &[&String],
+    body_terms: &[&String],
+    k: usize,
+    files_only: bool,
+) -> (usize, Vec<SearchHit>) {
+    use std::collections::BinaryHeap;
+    let ascii_bmhs: Option<Vec<AsciiBmh>> = if body_terms
+        .iter()
+        .all(|t| !t.is_empty() && t.is_ascii() && !t.contains('\r') && !t.contains('\n'))
+    {
+        Some(body_terms.iter().map(|t| AsciiBmh::new(t)).collect())
+    } else {
+        None
+    };
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let chunk = files.len().div_ceil(nthreads).max(1);
+    let keep_bytes = !files_only && k > 0;
+    let parts: Vec<(usize, BinaryHeap<SearchHit>)> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let bmhs = ascii_bmhs.as_deref();
+        for part in files.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                let mut local_total = 0usize;
+                let mut top: BinaryHeap<SearchHit> = BinaryHeap::new();
+                let mut read_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+                for fp in part {
+                    let Some((score, rel)) =
+                        score_one(fp, root, path_terms, body_terms, bmhs, &mut read_buf)
+                    else {
+                        continue;
+                    };
+                    local_total += 1;
+                    if k == 0 {
+                        continue;
+                    }
+                    if top.len() < k {
+                        top.push(SearchHit {
+                            score,
+                            rel,
+                            raw: if keep_bytes {
+                                read_buf.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    } else if let Some(worst) = top.peek() {
+                        if cmp_best_first(score, &rel, worst.score, &worst.rel).is_lt() {
+                            top.pop();
+                            top.push(SearchHit {
+                                score,
+                                rel,
+                                raw: if keep_bytes {
+                                    read_buf.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                            });
+                        }
+                    }
+                }
+                (local_total, top)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    let mut total = 0usize;
+    let mut merged: BinaryHeap<SearchHit> = BinaryHeap::new();
+    for (local_total, top) in parts {
+        total += local_total;
+        for hit in top {
+            if merged.len() < k {
+                merged.push(hit);
+            } else if let Some(worst) = merged.peek() {
+                if hit < *worst {
+                    merged.pop();
+                    merged.push(hit);
+                }
+            }
+        }
+    }
+    (total, merged.into_sorted_vec())
 }
 
 fn cmd_search(args: &[String], orig: &[String]) -> ! {
@@ -390,61 +515,12 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     // path, then lexicographic — deterministic across engines.
     let path_terms: Vec<&String> = terms.iter().filter(|t| t.contains('/')).collect();
     let body_terms: Vec<&String> = terms.iter().filter(|t| !t.contains('/')).collect();
-    let ascii_bmhs: Option<Vec<AsciiBmh>> = if body_terms
-        .iter()
-        .all(|t| !t.is_empty() && t.is_ascii() && !t.contains('\r') && !t.contains('\n'))
-    {
-        Some(body_terms.iter().map(|t| AsciiBmh::new(t)).collect())
-    } else {
-        None
-    };
     // Parallel scan: per-file open+read dominates warm-cache time (measured
     // 2026-08-27: ~72% of wall). Chunk the file list across threads; scoring is
-    // pure per-file, and the final sort restores the deterministic order, so
+    // pure per-file, and the bounded merge restores the deterministic order, so
     // output is byte-identical to the sequential form (engine-parity-tested).
-    let nthreads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
-    let chunk = files.len().div_ceil(nthreads).max(1);
-    let mut hits: Vec<(usize, String, usize)> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for (ci, part) in files.chunks(chunk).enumerate() {
-            let base_idx = ci * chunk;
-            let root = root.as_path();
-            let path_terms = &path_terms;
-            let body_terms = &body_terms;
-            let bmhs = ascii_bmhs.as_deref();
-            handles.push(s.spawn(move || {
-                let mut local: Vec<(usize, String, usize)> = Vec::new();
-                let mut read_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-                for (offset, fp) in part.iter().enumerate() {
-                    if let Some(h) = score_one(
-                        fp,
-                        base_idx + offset,
-                        root,
-                        path_terms,
-                        body_terms,
-                        bmhs,
-                        &mut read_buf,
-                    ) {
-                        local.push(h);
-                    }
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    #[allow(unreachable_code)]
-    hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.len().cmp(&b.1.len()))
-            .then(a.1.cmp(&b.1))
-    });
+    let (total_hits, winners) =
+        search_files(&root, &files, &path_terms, &body_terms, k, files_only);
     // Zero hits is python's to answer, not ours. python emits a phrase hint
     // ("matched as ONE phrase ... retry unquoted") that this engine does not
     // implement; printing a bare "(0 of 0 matches)" here silently un-ships that
@@ -467,7 +543,7 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     // "Multi-word" is python's `len(t.split()) > 1`: str.split() also breaks
     // on U+001C..U+001F, which char::is_whitespace does not count.
     let py_space = err::py_space;
-    if hits.is_empty()
+    if total_hits == 0
         && !readpath::from_py()
         && terms
             .iter()
@@ -479,7 +555,7 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
         std::env::set_var("VV_NATIVE_ZERO", std::process::id().to_string());
         exec_python(orig);
     }
-    let shown = hits.len().min(k);
+    let shown = winners.len();
     // Build the full output once and emit it in one shot: out_bytes must be
     // the byte length of what was actually written (headings, snippets,
     // trailer), not the hit count -- readpath::run's arms all emit(&buf)
@@ -487,17 +563,20 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     let mut buf = String::new();
     if files_only {
         // --files: matching paths only, same ranking, same trailer (parity-pinned).
-        for (_score, rel, _idx) in hits.iter().take(k) {
-            buf.push_str(rel);
+        for hit in &winners {
+            buf.push_str(&hit.rel);
             buf.push('\n');
         }
     } else {
-        for (score, rel, idx) in hits.iter().take(k) {
-            let snip = build_snippet(&files[*idx], &body_terms, w);
-            buf.push_str(&format!("== {} (score {})\n{}\n\n", rel, score, snip));
+        for hit in &winners {
+            let snip = build_snippet_from_bytes(&hit.raw, &body_terms, w);
+            buf.push_str(&format!(
+                "== {} (score {})\n{}\n\n",
+                hit.rel, hit.score, snip
+            ));
         }
     }
-    buf.push_str(&format!("({} of {} matches)\n", shown, hits.len()));
+    buf.push_str(&format!("({} of {} matches)\n", shown, total_hits));
     let n = readpath::emit(&buf);
     // Python delegates search to this binary with VV_FROM_PY set and logs its
     // own row at exit (cmd_search in vv_impl.py) -- logging here too would
@@ -567,7 +646,10 @@ fn cmd_linkscan(args: &[String]) {
         }
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_default())
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
             .collect()
     });
     for p in parts {
@@ -811,5 +893,92 @@ fn main() {
             eprintln!("usage: vv COMMAND [ARGS] — next: vv --help for the command list");
             exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{build_snippet_from_bytes, search_files};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("vv-search-{}-{}-{}", tag, std::process::id(), ns));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn search_snippet_matches_scored_read_after_edit_or_delete() {
+        let dir = make_temp_dir("concurrent");
+        let edited = dir.join("Edited.md");
+        let removed = dir.join("Removed.md");
+        fs::write(
+            &edited,
+            "# Edited\r\n\r\nNeedleOne appears twice: NeedleOne.\r\n",
+        )
+        .unwrap();
+        fs::write(&removed, "# Removed\n\nNeedleOne once.\n").unwrap();
+
+        let files = vec![edited.clone(), removed.clone()];
+        let term = "needleone".to_string();
+        let body_terms = vec![&term];
+        let (total, winners) = search_files(&dir, &files, &[], &body_terms, 5, false);
+        assert_eq!(total, 2);
+        assert_eq!(winners.len(), 2);
+        assert_eq!(winners[0].rel, "Edited.md");
+        assert_eq!(winners[0].score, 2);
+        assert_eq!(winners[1].rel, "Removed.md");
+        assert_eq!(winners[1].score, 1);
+
+        // Mutate and delete both files BEFORE snippet rendering: snippets MUST
+        // still come from the scored bytes rather than reopening disk.
+        fs::write(&edited, "# Edited\n\nCompletely unrelated rewrite.\n").unwrap();
+        fs::remove_file(&removed).unwrap();
+
+        let snip_edited = build_snippet_from_bytes(&winners[0].raw, &body_terms, 200);
+        let snip_removed = build_snippet_from_bytes(&winners[1].raw, &body_terms, 200);
+        assert!(
+            snip_edited.contains("NeedleOne") && !snip_edited.contains('\r'),
+            "expected CRLF-normalized scored snippet, got: {:?}",
+            snip_edited
+        );
+        assert!(
+            snip_removed.contains("NeedleOne"),
+            "expected non-empty scored snippet after delete, got: {:?}",
+            snip_removed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_top_k_preserves_deterministic_tie_order() {
+        let dir = make_temp_dir("tiebreak");
+        let paths = [
+            dir.join("longer-name.md"),
+            dir.join("b.md"),
+            dir.join("a.md"),
+            dir.join("top.md"),
+        ];
+        fs::write(&paths[0], "hit\n").unwrap();
+        fs::write(&paths[1], "hit\n").unwrap();
+        fs::write(&paths[2], "hit\n").unwrap();
+        fs::write(&paths[3], "hit hit\n").unwrap();
+
+        let term = "hit".to_string();
+        let body_terms = vec![&term];
+        let (total, winners) = search_files(&dir, &paths, &[], &body_terms, 3, true);
+        assert_eq!(total, 4);
+        let rels: Vec<&str> = winners.iter().map(|h| h.rel.as_str()).collect();
+        assert_eq!(rels, vec!["top.md", "a.md", "b.md"]);
+        assert!(winners.iter().all(|h| h.raw.is_empty()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

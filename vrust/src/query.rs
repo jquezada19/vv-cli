@@ -78,9 +78,11 @@ fn parse_fm_line(line: &str) -> Option<(String, String, bool)> {
     Some((key, value, raw_empty))
 }
 
-/// Parse an indented YAML block-list item `^[ \t]+-[ \t]+(.*)$`, returning the
-/// trimmed, double-quote-stripped item if non-empty.
-fn parse_fm_list_item(line: &str) -> Option<&str> {
+/// Parse an indented YAML block-list item `^[ \t]+-[ \t]+(.*)$`.
+/// Returns `None` when the line is not a list item, `Some(None)` for a
+/// syntactically valid list line whose trimmed/unquoted item is empty (e.g.
+/// `  - ""` or `  -   `), and `Some(Some(item))` for a non-empty item.
+fn parse_fm_list_item(line: &str) -> Option<Option<&str>> {
     let b = line.as_bytes();
     let mut i = 0;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
@@ -98,7 +100,7 @@ fn parse_fm_list_item(line: &str) -> Option<&str> {
         return None;
     }
     let item = line[i..].trim().trim_matches('"');
-    (!item.is_empty()).then_some(item)
+    Some((!item.is_empty()).then_some(item))
 }
 
 /// Read only the frontmatter block of `path` (BOM tolerant), stopping at the
@@ -148,8 +150,10 @@ fn read_fm_props(path: &Path) -> Result<HashMap<String, String>, ()> {
             }
             props.insert(k, v);
         } else if list_key.is_some() {
-            if let Some(item) = parse_fm_list_item(lt) {
-                list_items.push(item.to_string());
+            if let Some(opt_item) = parse_fm_list_item(lt) {
+                if let Some(item) = opt_item {
+                    list_items.push(item.to_string());
+                }
             } else if lt.trim().is_empty() || lt.trim_start().starts_with('#') {
                 continue;
             } else if let Some(prev) = list_key.take() {

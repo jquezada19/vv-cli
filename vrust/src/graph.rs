@@ -624,7 +624,7 @@ fn cmd_backlinks(ref_: &str, vault: &Path, t0: Instant) -> Outcome {
             .min(files.len())
             .max(1);
         let chunk = files.len().div_ceil(nthreads).max(1);
-        let found: Vec<String> = std::thread::scope(|s| {
+        let found: Option<Vec<String>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(nthreads);
             let fp_ref = &fp;
             let tgt_base_ref = tgt_base.as_str();
@@ -662,11 +662,15 @@ fn cmd_backlinks(ref_: &str, vault: &Path, t0: Instant) -> Outcome {
                     local
                 }));
             }
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().ok()?);
+            }
+            Some(all)
         });
+        let Some(found) = found else {
+            return Outcome::Fallback;
+        };
         hits.extend(found);
     }
     let mut sorted: Vec<String> = hits.into_iter().collect();
@@ -804,7 +808,7 @@ fn cmd_orphans(folder: &str, vault: &Path, t0: Instant) -> Outcome {
             .min(files.len())
             .max(1);
         let chunk = files.len().div_ceil(nthreads).max(1);
-        let live: Vec<(PathBuf, String, Vec<(char, String)>)> = std::thread::scope(|s| {
+        let live: Option<Vec<(PathBuf, String, Vec<(char, String)>)>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(nthreads);
             for part in files.chunks(chunk) {
                 handles.push(s.spawn(move || {
@@ -817,11 +821,15 @@ fn cmd_orphans(folder: &str, vault: &Path, t0: Instant) -> Outcome {
                     local
                 }));
             }
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().ok()?);
+            }
+            Some(all)
         });
+        let Some(live) = live else {
+            return Outcome::Fallback;
+        };
         for (p, rp, file_links) in &live {
             record(p, rp, file_links);
         }

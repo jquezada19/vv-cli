@@ -317,9 +317,9 @@ More: [engines and caches](https://github.com/jquezada19/vv-cli/blob/main/docs/a
   not sections.
 - `head` prints frontmatter as it is. Queries (`board`, `props`, `tags`) read
   simple one-line `key: value` fields and multi-line YAML block lists (indented
-  `- item` lines, joined with `, `): inline lists come back as text, and block
-  scalars and nested maps are not interpreted. `set` quotes a value YAML would
-  misread, such as `a: b`.
+  `- item` lines, joined with `, `, so an item containing a comma is split by
+  `tags`): inline lists come back as text, and block scalars and nested maps
+  are not interpreted. `set` quotes a value YAML would misread, such as `a: b`.
 - `unresolved` and `lint --quick` check wikilinks (bare targets by basename,
   path-qualified targets containing `/` by vault-relative path), not Markdown
   links.
