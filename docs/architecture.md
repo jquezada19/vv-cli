@@ -32,21 +32,28 @@ two cannot call each other in a loop.
 
 Success paths: `outline`, `read NOTE SEC`, `show`, `head`, `resolve`,
 `search`, `links`, `backlinks`, `orphans`, `deadends`, `board`, `tags`,
-`props`, `set`, `unset`, `append NOTE TEXT`, `appendsec` and `patch`, plus
-`--version` and a bare `vv`. Some forms of these still go to Python, including
-`read NOTE` with no section and `append NOTE SEC TEXT`.
+`props`, `set`, `unset`, `append` (both `NOTE TEXT` and `NOTE SEC TEXT`),
+`appendsec`, `prepend`, `daily-append`, `new` and `patch`, plus `--version`
+and a bare `vv`. Some forms still go to Python, including `read NOTE` with no
+section, `new --template` with glob metacharacters/leading `.`/`/`/symlinked
+template directories, and CAS conflict retries (deferred until D9).
 
 Refusals it words itself, in Python's exact bytes and exit codes, when the
 call carries no global flag:
 
-- a wrong operand count for any of those commands, and a search with no query;
+- a wrong operand count for any of those commands, `usage: unknown command`
+  with alias and `difflib` suggestions, and a search with no query;
+- section refusals (`not-found: no section`, `ambiguous:` by title, prefix,
+  or content sha8), `dirty:` pending-journal refusals (exit 4), `utf8:`
+  (exit 5) and unreadable-note refusals, `read`/`show`/`patch`/`set`/`unset`
+  and `new`/`daily-append` validation refusals;
 - a reference that leaves the vault (`escape:`), that names several notes
   (`ambiguous:`), or that a write cannot prove unique because a directory
   could not be listed (`refused:`);
 - an ASCII miss (`not-found:`, with a `did you mean:` line ranked by substring
   match and native `difflib` similarity when candidates exist).
 
-Still Python's, by hand-off: every other command; section errors; `--jsonl`;
+Still Python's, by hand-off: every other command; `--jsonl`;
 `<command> --help`; any `--limit` or `--vault` that is not in its plainest
 form; a note lookup by name over a directory that cannot be listed (it answers
 with a warning); and a bare note name outside ASCII. Native `search` is not in

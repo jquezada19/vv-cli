@@ -1,17 +1,17 @@
-// write.rs — native write commands (set, unset, append, appendsec, patch).
-// Ported from src/vv_impl.py: yaml_scalar (+ _YAML_LEAD, _is_wellformed_quoted,
-// _is_balanced_flow), split_fm_full, block_scalar_key, file_sig, atomic_write,
-// splice, and the _dirty_gate journal check. Refusals for these commands
-// (dirty:, utf8:, bad set key, block scalar, no frontmatter/key, section
-// misses, patch H0 frontmatter and stale hash) are worded natively via err.rs.
+// write.rs — native write commands (set, unset, append, appendsec, prepend,
+// daily-append, new, patch). Ported from src/vv_impl.py: yaml_scalar
+// (+ _YAML_LEAD, _is_wellformed_quoted, _is_balanced_flow), split_fm_full,
+// block_scalar_key, file_sig, atomic_write, splice, and the _dirty_gate
+// journal check. Refusals for these commands are worded natively via err.rs.
 //
-// Stage 1f (3-arg append, prepend, daily-append, new) and D9 (CAS conflict
-// stale refusal) still hand off to python.
+// D9 (CAS conflict stale refusal) still hands off to python; `new --template`
+// hands off on glob metacharacters, leading `.`, `/`, or symlinked template
+// directories.
 #![allow(dead_code)]
 use crate::readpath::{self, Outcome};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const BOM: char = '\u{feff}';
@@ -188,15 +188,28 @@ fn fm_join(p: &FmParts) -> String {
     )
 }
 
-/// Atomic write with optional CAS on the pre-read signature. Returns false on
-/// ANY doubt (CAS mismatch, io error) — caller must Fallback, never emit text.
-fn atomic_write(fp: &Path, content: &str, expect_sig: Option<Sig>) -> bool {
+/// Atomic write with optional CAS on the pre-read signature. When `allow_create`
+/// is true, creates a new file (following a dangling symlink via `realpath_of`).
+/// Returns false on ANY doubt (CAS mismatch, io error) — caller must Fallback.
+fn atomic_write_opts(
+    fp: &Path,
+    content: &str,
+    expect_sig: Option<Sig>,
+    allow_create: bool,
+) -> bool {
     let target: PathBuf = match fs::symlink_metadata(fp) {
-        Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(fp) {
-            Ok(p) => p,
-            Err(_) => return false,
-        },
+        Ok(m) if m.file_type().is_symlink() => {
+            if allow_create {
+                readpath::realpath_of(fp)
+            } else {
+                match fs::canonicalize(fp) {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            }
+        }
         Ok(_) => fp.to_path_buf(),
+        Err(_) if allow_create => fp.to_path_buf(),
         Err(_) => return false,
     };
     if let Some(sig) = expect_sig {
@@ -217,6 +230,7 @@ fn atomic_write(fp: &Path, content: &str, expect_sig: Option<Sig>) -> bool {
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp)
         {
             Ok(f) => break f,
@@ -246,6 +260,10 @@ fn atomic_write(fp: &Path, content: &str, expect_sig: Option<Sig>) -> bool {
         return false;
     }
     true
+}
+
+fn atomic_write(fp: &Path, content: &str, expect_sig: Option<Sig>) -> bool {
+    atomic_write_opts(fp, content, expect_sig, false)
 }
 
 // ---------- split_fm_full (fm, body, tail, bom) ----------
@@ -688,13 +706,73 @@ fn cmd_unset(vault: &Path, args: &[String]) -> Outcome {
 }
 
 fn cmd_append(vault: &Path, args: &[String]) -> Outcome {
-    if args.len() != 2 {
+    if args.len() != 2 && args.len() != 3 {
         return Outcome::Fallback;
     }
     if let Err(o) = check_dirty_gate(vault, "append") {
         return o;
     }
     let t0 = std::time::Instant::now();
+    if args.len() == 3 {
+        let (ref_, sid, text_arg) = (&args[0], &args[1], &args[2]);
+        let fp = match readpath::resolve(vault, ref_, "append") {
+            Ok(f) => f,
+            Err(o) => return o,
+        };
+        let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+        let sig = match file_sig(&fp) {
+            Some(s) => s,
+            None => return Outcome::Fallback,
+        };
+        let text = match readpath::read_raw(vault, &fp, "append") {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+        let (lines, secs) = readpath::parse(&text);
+        match readpath::find_sec(&lines, &secs, sid) {
+            Ok((s, _kind)) => {
+                // Delegates to appendsec under the canonical section id on one
+                // guarded snapshot (mirrors cmd_append in src/vv_impl.py; a CAS
+                // conflict hands off to python until D9 replaces silent retry).
+                let sec_id = s.id.clone();
+                let _ = readpath::SEL_KIND.set("id");
+                let mut ins = s.end;
+                while ins > s.start && lines[ins - 1].trim_matches(crate::err::py_space).is_empty()
+                {
+                    ins -= 1;
+                }
+                let payload: Vec<String> = text_arg
+                    .replace("\r\n", "\n")
+                    .split('\n')
+                    .map(str::to_string)
+                    .collect();
+                let new_content = splice(&lines, ins, ins, &payload);
+                if !atomic_write(&fp, &new_content, Some(sig)) {
+                    return Outcome::Fallback;
+                }
+                let out = format!("appended to {} in {}\n", sec_id, rel_of(vault, &fp));
+                let n = readpath::emit(&out);
+                readpath::log_metrics("appendsec", t0, n, cf, Some("id"));
+                return Outcome::Done(0);
+            }
+            Err(readpath::SecMiss::Ambiguous { .. }) => {
+                return match readpath::find_sec_or_die(&lines, &secs, sid, ref_, "appendsec", false)
+                {
+                    Ok(_) => Outcome::Fallback,
+                    Err(o) => o,
+                };
+            }
+            Err(readpath::SecMiss::NotFound) => {
+                let nxt = crate::err::next_from_table("append", &["NOTE", "TEXT"], args);
+                return crate::err::die(
+                    "append",
+                    "usage: append takes 2 positional args, got 3 (TEXT is one argument; quote it; a section append is appendsec)",
+                    Some(&nxt),
+                    1,
+                );
+            }
+        }
+    }
     let (ref_, text_arg) = (&args[0], &args[1]);
     let fp = match readpath::resolve(vault, ref_, "append") {
         Ok(f) => f,
@@ -755,7 +833,7 @@ fn cmd_appendsec(vault: &Path, args: &[String]) -> Outcome {
         Err(o) => return o,
     };
     let mut ins = s.end;
-    while ins > s.start && lines[ins - 1].trim().is_empty() {
+    while ins > s.start && lines[ins - 1].trim_matches(crate::err::py_space).is_empty() {
         ins -= 1;
     }
     // the payload's own line breaks are normalised: each of its lines takes the chosen terminator
@@ -771,6 +849,509 @@ fn cmd_appendsec(vault: &Path, args: &[String]) -> Outcome {
     let out = format!("appended to {} in {}\n", sid, rel_of(vault, &fp));
     let n = readpath::emit(&out);
     readpath::log_metrics("appendsec", t0, n, cf, Some(kind));
+    Outcome::Done(0)
+}
+
+fn cmd_prepend(vault: &Path, args: &[String]) -> Outcome {
+    if args.len() != 2 {
+        return Outcome::Fallback;
+    }
+    if let Err(o) = check_dirty_gate(vault, "prepend") {
+        return o;
+    }
+    let t0 = std::time::Instant::now();
+    let (ref_, text_arg) = (&args[0], &args[1]);
+    let fp = match readpath::resolve(vault, ref_, "prepend") {
+        Ok(f) => f,
+        Err(o) => return o,
+    };
+    let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+    let sig = match file_sig(&fp) {
+        Some(s) => s,
+        None => return Outcome::Fallback,
+    };
+    let cur = match readpath::read_raw(vault, &fp, "prepend") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let (fm, body, tail, bom) = split_fm_full(&cur);
+    let new_content = if fm.is_none() {
+        let rest = &cur[bom.len()..];
+        let first = rest.split('\n').next().unwrap_or("");
+        let eol = if first.ends_with('\r') && rest.contains('\n') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let ins = format!(
+            "{}{}",
+            text_arg.replace("\r\n", "\n").replace('\n', eol),
+            eol
+        );
+        format!("{}{}{}", bom, ins, rest)
+    } else {
+        let eol = if tail == "\n" || tail == "\r\n" {
+            tail.as_str()
+        } else {
+            last_eol(&cur)
+        };
+        let ins = format!(
+            "{}{}",
+            text_arg.replace("\r\n", "\n").replace('\n', eol),
+            eol
+        );
+        let head_len = cur.len() - body.len();
+        let sep = if tail.is_empty() { eol } else { "" };
+        format!("{}{}{}{}", &cur[..head_len], sep, ins, body)
+    };
+    if !atomic_write(&fp, &new_content, Some(sig)) {
+        return Outcome::Fallback;
+    }
+    let out = format!("prepended to {}\n", rel_of(vault, &fp));
+    let n = readpath::emit(&out);
+    readpath::log_metrics("prepend", t0, n, cf, None);
+    Outcome::Done(0)
+}
+
+fn is_today_heading(title: &str) -> bool {
+    let t = title.trim_matches(crate::err::py_space);
+    if t.len() < 5 || !t.as_bytes()[..5].eq_ignore_ascii_case(b"today") {
+        return false;
+    }
+    let rest = &t[5..];
+    rest.is_empty()
+        || rest
+            .trim_start_matches(crate::err::py_space)
+            .starts_with('(')
+}
+
+fn cmd_daily_append(vault: &Path, args: &[String]) -> Outcome {
+    if args.len() != 1 {
+        return Outcome::Fallback;
+    }
+    if let Err(o) = check_dirty_gate(vault, "daily-append") {
+        return o;
+    }
+    let t0 = std::time::Instant::now();
+    let text_arg = &args[0];
+    let today = match std::env::var_os("VV_TODAY") {
+        Some(v) if !v.is_empty() => match v.into_string() {
+            Ok(s) => s,
+            Err(_) => return Outcome::Fallback,
+        },
+        _ => match std::process::Command::new("date").arg("+%Y-%m-%d").output() {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            _ => return Outcome::Fallback,
+        },
+    };
+    if today.is_empty() || today.contains(['*', '?', '[', '/']) {
+        return Outcome::Fallback;
+    }
+    let sd = vault.join("Standups");
+    let mut hits: Vec<PathBuf> = Vec::new();
+    match fs::read_dir(&sd) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let os = entry.file_name();
+                let Some(name) = os.to_str() else {
+                    return Outcome::Fallback;
+                };
+                if !name.starts_with('.')
+                    && name
+                        .strip_suffix(".md")
+                        .is_some_and(|stem| stem.contains(&today))
+                {
+                    hits.push(sd.join(name));
+                }
+            }
+            hits.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        }
+        Err(e) if sd.is_dir() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return crate::err::die(
+                "daily-append",
+                "refused: cannot prove today's standup is absent — unreadable: Standups",
+                Some("vv doctor"),
+                1,
+            );
+        }
+        Err(_) => {}
+    }
+    if hits.is_empty() {
+        let suggested = format!("Standups/Standup {}", today);
+        return crate::err::die(
+            "daily-append",
+            &format!("not-found: no standup note for {} under Standups/", today),
+            Some(&format!(
+                "vv new {} --template 'Daily Standup'",
+                crate::err::q(&suggested, "NOTE")
+            )),
+            1,
+        );
+    }
+    if hits.len() > 1 {
+        return crate::err::die(
+            "daily-append",
+            &format!("ambiguous: {} standup notes for {}", hits.len(), today),
+            Some(&format!("vv search {} --files", today)),
+            1,
+        );
+    }
+    let fp = &hits[0];
+    let sig = match file_sig(fp) {
+        Some(s) => s,
+        None => return Outcome::Fallback,
+    };
+    let cur = match readpath::read_raw(vault, fp, "daily-append") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let eol = last_eol(&cur);
+    let (lines, secs) = readpath::parse(&cur);
+    let todays: Vec<&readpath::Sec> = secs
+        .iter()
+        .filter(|s| s.level == 2 && is_today_heading(&s.title))
+        .collect();
+    if todays.len() > 1 {
+        let ids: Vec<&str> = todays.iter().map(|s| s.id.as_str()).collect();
+        let r = rel_of(vault, fp);
+        return crate::err::die(
+            "daily-append",
+            &format!(
+                "ambiguous: {} Today sections ({})",
+                todays.len(),
+                ids.join(", ")
+            ),
+            Some(&format!("vv outline {}", crate::err::q(&r, "NOTE"))),
+            1,
+        );
+    }
+    if let Some(s) = todays.first() {
+        let nxt = secs
+            .iter()
+            .find(|t| t.start > s.start && t.level > 0 && t.level <= 2)
+            .map_or(lines.len(), |t| t.start);
+        let mut ins = nxt;
+        while ins > s.start && lines[ins - 1].trim_matches(crate::err::py_space).is_empty() {
+            ins -= 1;
+        }
+        let payload: Vec<String> = text_arg
+            .replace("\r\n", "\n")
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        let new_content = splice(&lines, ins, ins, &payload);
+        if !atomic_write(fp, &new_content, Some(sig)) {
+            return Outcome::Fallback;
+        }
+        let out = format!(
+            "appended to {} ({}) in {}\n",
+            s.id,
+            s.title,
+            rel_of(vault, fp)
+        );
+        let n = readpath::emit(&out);
+        readpath::log_metrics("daily-append", t0, n, 0, Some("today"));
+        return Outcome::Done(0);
+    }
+    let sep = if cur.ends_with('\n') || cur.is_empty() {
+        ""
+    } else {
+        eol
+    };
+    let payload = text_arg.replace("\r\n", "\n").replace('\n', eol);
+    let new_content = format!("{}{}{}{}", cur, sep, payload, eol);
+    if !atomic_write(fp, &new_content, Some(sig)) {
+        return Outcome::Fallback;
+    }
+    let out = format!(
+        "appended to {} (no Today section — appended at end)\n",
+        rel_of(vault, fp)
+    );
+    let n = readpath::emit(&out);
+    readpath::log_metrics("daily-append", t0, n, 0, Some("eof"));
+    Outcome::Done(0)
+}
+
+fn walk_templates(dir: &Path, tmpl: &str, out: &mut Vec<PathBuf>) -> bool {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return true,
+    };
+    for entry in rd.flatten() {
+        let os = entry.file_name();
+        let Some(name) = os.to_str() else {
+            return false;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = dir.join(name);
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        let matches = name
+            .strip_suffix(".md")
+            .is_some_and(|stem| stem.starts_with(tmpl));
+        if ft.is_symlink() {
+            if p.is_dir() {
+                return false; // symlinked dir inside Templates: let python handle cycles
+            }
+            if matches {
+                out.push(p);
+            }
+        } else if ft.is_dir() {
+            if matches {
+                return false; // dir named `<tmpl>*.md` is a glob hit in python
+            }
+            if !walk_templates(&p, tmpl, out) {
+                return false;
+            }
+        } else if matches {
+            out.push(p);
+        }
+    }
+    true
+}
+
+fn cmd_new(vault: &Path, args: &[String]) -> Outcome {
+    let t0 = std::time::Instant::now();
+    let mut path: Option<String> = None;
+    let mut template: Option<String> = None;
+    let mut kv: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(flag_key) = a.strip_prefix("--") {
+            let valid = a == "--template"
+                || (crate::err::fm_key_ok(flag_key)
+                    && !matches!(flag_key, "key" | "limit" | "vault" | "jsonl"));
+            if !valid {
+                return crate::err::die(
+                    "new",
+                    &format!(
+                        "usage: new takes --KEY VALUE (the flag is the property name), got {}",
+                        crate::err::q(a, "FLAG")
+                    ),
+                    Some("vv new --help"),
+                    1,
+                );
+            }
+            let Some(v) = args.get(i + 1) else {
+                return crate::err::die(
+                    "new",
+                    &format!("usage: new flag {} needs a value", crate::err::q(a, "FLAG")),
+                    Some("vv new --help"),
+                    1,
+                );
+            };
+            if v.starts_with("--") && crate::err::is_flag(v) {
+                return crate::err::die(
+                    "new",
+                    &format!("usage: new flag {} needs a value", crate::err::q(a, "FLAG")),
+                    Some("vv new --help"),
+                    1,
+                );
+            }
+            i += 1;
+            if a == "--template" {
+                template = Some(v.clone());
+            } else if let Some(slot) = kv.iter_mut().find(|(k, _)| k == flag_key) {
+                slot.1 = v.clone();
+            } else {
+                kv.push((flag_key.to_string(), v.clone()));
+            }
+        } else if path.is_none() {
+            path = Some(a.clone());
+        } else {
+            return crate::err::die(
+                "new",
+                &format!(
+                    "usage: new takes PATH, got extra positional '{}' (quote a multi-word PATH or VALUE)",
+                    a
+                ),
+                Some("vv new --help"),
+                1,
+            );
+        }
+        i += 1;
+    }
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return crate::err::die(
+            "new",
+            "usage: new PATH [--template NAME] [--KEY VALUE ...]",
+            None,
+            1,
+        );
+    };
+    if let Err(o) = check_dirty_gate(vault, "new") {
+        return o;
+    }
+    let rel_path = if path.ends_with(".md") {
+        path
+    } else {
+        format!("{}.md", path)
+    };
+    let fp = match readpath::typed(vault, &rel_path) {
+        Some(p) => p,
+        None => {
+            return crate::err::die(
+                "new",
+                &format!("escape: path leaves the vault: {}", rel_path),
+                None,
+                1,
+            );
+        }
+    };
+    if fp.exists() {
+        return crate::err::die(
+            "new",
+            &format!("exists: {}", rel_of(vault, &fp)),
+            Some("pick another name or edit it"),
+            1,
+        );
+    }
+    let mut content = String::new();
+    if let Some(tmpl) = template.as_deref().filter(|s| !s.is_empty()) {
+        if tmpl.starts_with('.') || tmpl.contains(['*', '?', '[', '/']) {
+            return Outcome::Fallback;
+        }
+        let troot = vault.join("Templates");
+        let mut hits: Vec<PathBuf> = Vec::new();
+        if troot.is_dir() && !walk_templates(&troot, tmpl, &mut hits) {
+            return Outcome::Fallback;
+        }
+        hits.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        if hits.is_empty() {
+            return crate::err::die(
+                "new",
+                &format!(
+                    "not-found: no template matching '{}' under Templates/",
+                    tmpl
+                ),
+                None,
+                1,
+            );
+        }
+        let exact: Vec<&PathBuf> = hits
+            .iter()
+            .filter(|h| {
+                h.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_suffix(".md"))
+                    == Some(tmpl)
+            })
+            .collect();
+        let chosen: &PathBuf = if exact.len() == 1 {
+            exact[0]
+        } else if !exact.is_empty() {
+            let names: Vec<String> = exact
+                .iter()
+                .take(5)
+                .map(|h| {
+                    let r = rel_of(&troot, h);
+                    r.strip_suffix(".md").unwrap_or(&r).to_string()
+                })
+                .collect();
+            return crate::err::die(
+                "new",
+                &format!(
+                    "ambiguous: template '{}' exists as {}",
+                    tmpl,
+                    names.join(" | ")
+                ),
+                Some("vv templates"),
+                1,
+            );
+        } else if hits.len() > 1 {
+            let names: Vec<String> = hits
+                .iter()
+                .take(5)
+                .map(|h| {
+                    h.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.strip_suffix(".md"))
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect();
+            return crate::err::die(
+                "new",
+                &format!(
+                    "ambiguous: template '{}' matches {}",
+                    tmpl,
+                    names.join(" | ")
+                ),
+                Some("vv templates"),
+                1,
+            );
+        } else {
+            &hits[0]
+        };
+        content = match readpath::read_raw(vault, chosen, "new") {
+            Ok(t) => t,
+            Err(o) => return o,
+        };
+    }
+    if !kv.is_empty()
+        && fm_parts(&content).is_none()
+        && content
+            .trim_start_matches(BOM)
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r')
+            == "---"
+    {
+        return crate::err::die(
+            "new",
+            "refused: template frontmatter is unterminated (no closing ---)",
+            Some("fix the template, or create the note without --KEY flags"),
+            1,
+        );
+    }
+    for (k, v) in &kv {
+        match fm_parts(&content) {
+            None => {
+                content = format!("---\n{}: {}\n---\n{}", k, v, content);
+            }
+            Some(mut p) => {
+                let prefix = format!("{}:", k);
+                match p.fm_lines.iter().position(|l| l.starts_with(&prefix)) {
+                    Some(idx) => {
+                        let cr = if p.fm_lines[idx].ends_with('\r') {
+                            "\r"
+                        } else {
+                            ""
+                        };
+                        p.fm_lines[idx] = format!("{}: {}{}", k, v, cr);
+                    }
+                    None => {
+                        match p.fm_lines.last_mut() {
+                            Some(last) => {
+                                if p.eol2 == "\r\n" {
+                                    last.push('\r');
+                                }
+                            }
+                            None => p.eol2 = p.eol1.clone(),
+                        }
+                        p.fm_lines.push(format!("{}: {}", k, v));
+                    }
+                }
+                content = fm_join(&p);
+            }
+        }
+    }
+    if let Some(d) = fp.parent() {
+        if !d.as_os_str().is_empty() && fs::create_dir_all(d).is_err() {
+            return Outcome::Fallback;
+        }
+    }
+    if !atomic_write_opts(&fp, &content, None, true) {
+        return Outcome::Fallback;
+    }
+    let out = format!("created {}\n", rel_of(vault, &fp));
+    let n = readpath::emit(&out);
+    readpath::log_metrics("new", t0, n, 0, None);
     Outcome::Done(0)
 }
 
@@ -911,8 +1492,10 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
         "unset" => cmd_unset(vault, args),
         "append" => cmd_append(vault, args),
         "appendsec" => cmd_appendsec(vault, args),
+        "prepend" => cmd_prepend(vault, args),
+        "daily-append" => cmd_daily_append(vault, args),
+        "new" => cmd_new(vault, args),
         "patch" => cmd_patch(vault, args),
-        // new / daily-append: not implemented — Fallback to python.
         _ => Outcome::Fallback,
     }
 }

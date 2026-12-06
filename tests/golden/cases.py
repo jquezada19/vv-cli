@@ -301,6 +301,37 @@ _extend("tags", [
     ("limit-zero", ["tags", "--limit", "0"], None),
     ("vault-missing-value", ["tags", "--vault"], None),
 ])
+CASES["prepend"] = [
+    ("frontmatter", ["prepend", "Area/Solo.md", "- top"], None),
+    ("no-frontmatter", ["prepend", "Plain.md", "- top"], None),
+    ("crlf", ["prepend", "Crlf.md", "- top"], None),
+    ("bom", ["prepend", "Bom.md", "- top"], None),
+    ("multi-line", ["prepend", "Area/Solo.md", "one\ntwo"], None),
+    ("by-id", ["prepend", "101", "- top"], None),
+    ("not-found", ["prepend", "Nope", "x"], None),
+    ("note-ambiguous-id", ["prepend", "202", "x"], None),
+    ("arity-1", ["prepend", "Area/Solo.md"], None),
+    ("arity-3", ["prepend", "Area/Solo.md", "a", "b"], None),
+]
+CASES["daily-append"] = [
+    ("arity-0", ["daily-append"], None),
+    ("arity-2", ["daily-append", "a", "b"], None),
+]
+CASES["new"] = [
+    ("plain", ["new", "Fresh"], None),
+    ("with-ext-and-folder", ["new", "Nested/Deep/Note.md"], None),
+    ("with-template", ["new", "FromTmpl", "--template", "Task"], None),
+    ("with-template-and-props", ["new", "FromTmplProps", "--template", "Task", "--status", "done", "--owner", "me"], None),
+    ("props-only", ["new", "PropsOnly", "--type", "note", "--status", "draft"], None),
+    ("exists", ["new", "Hub"], None),
+    ("escape", ["new", "../outside"], None),
+    ("missing-template", ["new", "BadTmpl", "--template", "NoSuch"], None),
+    ("template-with-ext", ["new", "BadExt", "--template", "Task.md"], None),
+    ("arity-0", ["new"], None),
+    ("extra-positional", ["new", "Fresh", "extra"], None),
+    ("bad-flag", ["new", "Fresh", "--key", "x"], None),
+    ("missing-flag-value", ["new", "Fresh", "--status"], None),
+]
 CASES["unknown"] = [
     ("typo-difflib", ["outlne"], None),
     ("substring", ["outlin"], None),

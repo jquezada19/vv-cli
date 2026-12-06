@@ -1,0 +1,2 @@
+{"argv": ["daily-append"], "exit": 1, "files": {}, "id": "daily-append/arity-0", "served": "native", "stderr": "usage: daily-append takes 1 positional args, got 0 — next: vv daily-append TEXT\n", "stdin": null, "stdout": ""}
+{"argv": ["daily-append", "a", "b"], "exit": 1, "files": {}, "id": "daily-append/arity-2", "served": "native", "stderr": "usage: daily-append takes 1 positional args, got 2 (TEXT is one argument; quote it) — next: vv daily-append 'a b'\n", "stdin": null, "stdout": ""}

@@ -668,7 +668,7 @@ fn within(vault: &Path, full: &[u8]) -> bool {
 /// python's `contain` for a TYPED reference: the joined path, or `None` when
 /// it leaves the vault. Unlike `contain` above, a path that does not exist is
 /// judged by where it would be.
-fn typed(vault: &Path, rel: &str) -> Option<PathBuf> {
+pub fn typed(vault: &Path, rel: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let full = if rel.starts_with('/') {
         PathBuf::from(rel)
@@ -1151,9 +1151,14 @@ pub fn log_metrics(op: &str, t0: std::time::Instant, out_bytes: usize, cf: u64, 
     if let Some(k) = REF_KIND.get() {
         sel_field.push_str(&format!(", \"ref\": \"{}\"", k));
     }
+    let cf_field = if cf > 0 {
+        format!(", \"cf_bytes\": {}", cf)
+    } else {
+        String::new()
+    };
     let rec = format!(
-        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": 0, \"cf_bytes\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}{}}}\n",
-        ts, op, ms, out_bytes, cf, env!("CARGO_PKG_VERSION"), src_field, sel_field);
+        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": 0{}, \"engine\": \"native\", \"ver\": \"{}\"{}{}}}\n",
+        ts, op, ms, out_bytes, cf_field, env!("CARGO_PKG_VERSION"), src_field, sel_field);
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(rec.as_bytes());
