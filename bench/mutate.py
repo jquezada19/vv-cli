@@ -316,6 +316,18 @@ MUTATIONS = [
      '        let chosen: &PathBuf = if exact.len() == 1 {',
      '        let chosen: &PathBuf = if false && exact.len() == 1 {',
      "tests/test_native_errors.py", 'F5[exact-beats-prefix]'),
+    ('write-widens-mode', 'vrust/src/write.rs',
+     '            .mode(0o600)',
+     '            .mode(0o644)',
+     "tests/test_native_errors.py", 'F6[owner-only-0600]'),
+    ('template-prefix-overlaps-ext', 'vrust/src/write.rs',
+     '            .strip_suffix(".md")\n            .is_some_and(|stem| stem.starts_with(tmpl));',
+     '            .starts_with(tmpl) && name.ends_with(".md");',
+     "tests/test_native_errors.py", 'F5[template-with-ext]'),
+    ('daily-append-overlaps-ext', 'vrust/src/write.rs',
+     '                        .strip_suffix(".md")\n                        .is_some_and(|stem| stem.contains(&today))',
+     '                        .ends_with(".md") && name.contains(&today)',
+     "tests/test_native_errors.py", 'F4[today-ext-no-overlap]'),
 ]
 
 

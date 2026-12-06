@@ -969,24 +969,29 @@ for label, argv in (
           and rn.get("engine") == "native",
           (got, want, rn, rp))
 
-# F3: prepend (closing --- with no trailing newline, empty frontmatter, utf8 exit 5)
+# F3: prepend (closing --- with no trailing newline, empty frontmatter, bom+crlf, utf8 exit 5, metrics parity)
 for label, raw, argv in (
     ("fm-no-tail", b"---\nk: v\n---", ["prepend", "Edge.md", "- first"]),
     ("empty-fm", b"---\n---\nbody\n", ["prepend", "Edge.md", "- first"]),
     ("bom-crlf", "\ufeff---\r\nk: v\r\n---\r\nbody\r\n".encode("utf-8"), ["prepend", "Edge.md", "a\nb"]),
     ("bad-utf8", b"# bad\n\xff\n", ["prepend", "Edge.md", "x"]),
 ):
-    bn, bp = Box(), Box()
+    bn, bp = Box(metrics=True), Box(metrics=True)
     for bx in (bn, bp):
         with open(os.path.join(bx.vault, "Edge.md"), "wb") as f_:
             f_.write(raw)
-    want = oracle(bp, argv)
     got = bn.run(argv)
+    py_env = dict(bp.env, VV_ENGINE="python")
+    py_env.pop("VV_NO_METRICS", None)
+    pr = subprocess.run([sys.executable, VV] + argv, capture_output=True, env=py_env, timeout=120, cwd=bp.base)
+    want = (pr.returncode, pr.stdout, pr.stderr)
     same_file = open(os.path.join(bn.vault, "Edge.md"), "rb").read() == open(os.path.join(bp.vault, "Edge.md"), "rb").read()
-    check(f"F3[{label}] prepend matches python bytes and file natively",
-          not bn.started() and got == want and same_file, (got, want))
+    rn, rp = (bn.rows() or [{}])[-1], (bp.rows() or [{}])[-1]
+    check(f"F3[{label}] prepend matches python bytes, file, and metrics natively",
+          not bn.started() and got == want and same_file and metrics_norm(rn) == metrics_norm(rp)
+          and rn.get("engine") == "native", (got, want, rn, rp))
 
-# F4: daily-append (Today H2 + H3, EOF fallback, CRLF, missing, ambiguous standups, ambiguous Today, unreadable Standups, metrics sel)
+# F4: daily-append (Today H2 + H3, EOF fallback, CRLF, missing, ambiguous standups, ambiguous Today, stem-only match, unreadable Standups, metrics parity)
 def _setup_standups(bx, files):
     sd = os.path.join(bx.vault, "Standups")
     os.makedirs(sd, exist_ok=True)
@@ -994,19 +999,20 @@ def _setup_standups(bx, files):
         with open(os.path.join(sd, name), "wb") as f_:
             f_.write(body)
 
-for label, files, text_arg, expect_sel in (
-    ("today-h3", {"Standup 2026-12-06.md": b"# S\n\n## Today (Sun)\n\n- a\n\n### Sub\n\n- b\n\n## Later\n\n- c\n"}, "- new", "today"),
-    ("eof-fallback", {"Standup 2026-12-06.md": b"# S\n\n## Yesterday\n\n- y\n"}, "- end", "eof"),
-    ("crlf", {"Standup 2026-12-06.md": b"# S\r\n\r\n## Today\r\n\r\n- a\r\n\r\n## Later\r\n\r\n- b\r\n"}, "- crlf", "today"),
-    ("missing", {}, "- x", None),
-    ("ambig-standup", {"Standup 2026-12-06 a.md": b"# a\n", "Standup 2026-12-06 b.md": b"# b\n"}, "- x", None),
-    ("ambig-today", {"Standup 2026-12-06.md": b"## Today\n\n- a\n\n## Today (2)\n\n- b\n"}, "- x", None),
+for label, files, today_val, text_arg in (
+    ("today-h3", {"Standup 2026-12-06.md": b"# S\n\n## Today (Sun)\n\n- a\n\n### Sub\n\n- b\n\n## Later\n\n- c\n"}, "2026-12-06", "- new"),
+    ("eof-fallback", {"Standup 2026-12-06.md": b"# S\n\n## Yesterday\n\n- y\n"}, "2026-12-06", "- end"),
+    ("crlf", {"Standup 2026-12-06.md": b"# S\r\n\r\n## Today\r\n\r\n- a\r\n\r\n## Later\r\n\r\n- b\r\n"}, "2026-12-06", "- crlf"),
+    ("missing", {}, "2026-12-06", "- x"),
+    ("ambig-standup", {"Standup 2026-12-06 a.md": b"# a\n", "Standup 2026-12-06 b.md": b"# b\n"}, "2026-12-06", "- x"),
+    ("ambig-today", {"Standup 2026-12-06.md": b"## Today\n\n- a\n\n## Today (2)\n\n- b\n"}, "2026-12-06", "- x"),
+    ("today-ext-no-overlap", {"A.md": b"# A\n"}, ".md", "- x"),
 ):
     bn, bp = Box(metrics=True), Box(metrics=True)
     _setup_standups(bn, files)
     _setup_standups(bp, files)
-    got = bn.run(["daily-append", text_arg], VV_TODAY="2026-12-06")
-    py_env = dict(bp.env, VV_ENGINE="python", VV_TODAY="2026-12-06")
+    got = bn.run(["daily-append", text_arg], VV_TODAY=today_val)
+    py_env = dict(bp.env, VV_ENGINE="python", VV_TODAY=today_val)
     py_env.pop("VV_NO_METRICS", None)
     pr = subprocess.run([sys.executable, VV, "daily-append", text_arg], capture_output=True, env=py_env, timeout=120, cwd=bp.base)
     want = (pr.returncode, pr.stdout, pr.stderr)
@@ -1014,10 +1020,10 @@ for label, files, text_arg, expect_sel in (
         open(os.path.join(bn.vault, "Standups", n), "rb").read() == open(os.path.join(bp.vault, "Standups", n), "rb").read()
         for n in files
     )
-    rn = (bn.rows() or [{}])[-1]
-    sel_ok = (expect_sel is None) or (rn.get("sel") == expect_sel and rn.get("op") == "daily-append" and rn.get("engine") == "native")
+    rn, rp = (bn.rows() or [{}])[-1], (bp.rows() or [{}])[-1]
     check(f"F4[{label}] daily-append matches python bytes, file, and metrics natively",
-          not bn.started() and got == want and same_files and sel_ok, (got, want, rn))
+          not bn.started() and got == want and same_files and metrics_norm(rn) == metrics_norm(rp)
+          and rn.get("engine") == "native", (got, want, rn, rp))
 
 if os.name == "posix" and os.geteuid() != 0:
     bn, bp = Box(), Box()
@@ -1042,7 +1048,7 @@ got = b.run(["daily-append", "- x"], VV_TODAY="2026-*")
 check("F4[glob-today] daily-append hands off cleanly on glob metacharacters in VV_TODAY",
       b.started() and got[0] == 42, got)
 
-# F5: new (exact-vs-prefix templates, duplicate exact across subfolders, unterminated FM, empty --template, repeated key, glob handoff)
+# F5: new (exact-vs-prefix templates, duplicate exact across subfolders, stem-only match, unterminated FM, empty --template, repeated key, no orphan dirs, metrics parity, handoffs)
 def _setup_tmpls(bx):
     for rel_, body in (
         ("Templates/Sub1/Dup.md", "---\ntype: a\n---\n# a\n"),
@@ -1063,27 +1069,53 @@ for label, argv, out_rel in (
     ("exact-beats-prefix", ["new", "Ex1", "--template", "Exact"], "Ex1.md"),
     ("ambig-exact-subfolders", ["new", "Dup1", "--template", "Dup"], None),
     ("ambig-prefix", ["new", "Pref1", "--template", "Pref"], None),
+    ("template-with-ext", ["new", "BadExt", "--template", "Task.md"], None),
     ("unterm-fm-refused", ["new", "Un1", "--template", "Unterm", "--status", "open"], None),
     ("unterm-fm-no-kv-ok", ["new", "Un2", "--template", "Unterm"], "Un2.md"),
     ("empty-fm-add-kv", ["new", "Em1", "--template", "EmptyFm", "--status", "open", "--status", "done"], "Em1.md"),
     ("empty-template-arg", ["new", "Blank1", "--template", ""], "Blank1.md"),
     ("value-starting-with-dashes-spaced", ["new", "DashVal", "--note", "-- not a flag"], "DashVal.md"),
 ):
-    bn, bp = Box(), Box()
+    bn, bp = Box(metrics=True), Box(metrics=True)
     _setup_tmpls(bn)
     _setup_tmpls(bp)
-    want = oracle(bp, argv)
     got = bn.run(argv)
+    py_env = dict(bp.env, VV_ENGINE="python")
+    py_env.pop("VV_NO_METRICS", None)
+    pr = subprocess.run([sys.executable, VV] + argv, capture_output=True, env=py_env, timeout=120, cwd=bp.base)
+    want = (pr.returncode, pr.stdout, pr.stderr)
     if out_rel is not None:
         fn_ = os.path.join(bn.vault, out_rel)
         fp_ = os.path.join(bp.vault, out_rel)
         same_file = os.path.exists(fn_) and os.path.exists(fp_) and open(fn_, "rb").read() == open(fp_, "rb").read()
     else:
         same_file = True
-    check(f"F5[{label}] new matches python bytes and file natively",
-          not bn.started() and got == want and same_file, (got, want))
+    rn, rp = (bn.rows() or [{}])[-1], (bp.rows() or [{}])[-1]
+    check(f"F5[{label}] new matches python bytes, file, and metrics natively",
+          not bn.started() and got == want and same_file and metrics_norm(rn) == metrics_norm(rp)
+          and rn.get("engine") == "native", (got, want, rn, rp))
 
-# F5-handoff: glob chars, leading dot, slash, or symlinked template dir hand off cleanly without writing
+# F5[template-with-ext-alt]: with both Task.md and `Task.md alternate.md`, `--template Task.md` selects only the latter
+bn, bp = Box(), Box()
+for bx in (bn, bp):
+    with open(os.path.join(bx.vault, "Templates", "Task.md alternate.md"), "w") as f_:
+        f_.write("# alt\n")
+want = oracle(bp, ["new", "AltOut", "--template", "Task.md"])
+got = bn.run(["new", "AltOut", "--template", "Task.md"])
+check("F5[template-with-ext-alt] --template Task.md matches only stems starting with Task.md",
+      not bn.started() and got == want and got[0] == 0
+      and open(os.path.join(bn.vault, "AltOut.md")).read() == "# alt\n", (got, want))
+
+# F5[nested-refusal-no-orphan-dir]: neither engine leaves empty parent directories behind on template refusal
+bn, bp = Box(), Box()
+want = oracle(bp, ["new", "NestedFail/Deep/X", "--template", "NoSuch"])
+got = bn.run(["new", "NestedFail/Deep/X", "--template", "NoSuch"])
+check("F5[nested-refusal-no-orphan-dir] refused nested new leaves no parent directory in either engine",
+      not bn.started() and got == want and got[0] == 1
+      and not os.path.exists(os.path.join(bn.vault, "NestedFail"))
+      and not os.path.exists(os.path.join(bp.vault, "NestedFail")), (got, want))
+
+# F5-handoff: glob chars, leading dot, slash, symlinked template dir, or dir named like a template hand off cleanly without writing
 for label, argv in (
     ("glob-star", ["new", "SubG/G1", "--template", "Ta*"]),
     ("leading-dot", ["new", "SubG/G2", "--template", ".hidden"]),
@@ -1100,6 +1132,51 @@ os.symlink(os.path.join(b.vault, "RealTmpl"), os.path.join(b.vault, "Templates",
 got = b.run(["new", "SubSym/S1", "--template", "Task"])
 check("F5-handoff[symlink-dir] new hands off cleanly when Templates/ contains a symlinked dir",
       b.started() and got[0] == 42 and not os.path.exists(os.path.join(b.vault, "SubSym")), got)
+
+b = Box()
+os.makedirs(os.path.join(b.vault, "Templates", "Task Dir.md"))
+got = b.run(["new", "SubDir/S1", "--template", "Task"])
+check("F5-handoff[dir-named-like-template] new hands off cleanly when a dir matches `<tmpl>*.md`",
+      b.started() and got[0] == 42 and not os.path.exists(os.path.join(b.vault, "SubDir")), got)
+
+# F6: vault path with glob metacharacters (`[Notes]`) and owner-only 0600 permissions on native writes
+bn, bp = Box(), Box()
+gn, gp = os.path.join(bn.base, "Work [Notes]"), os.path.join(bp.base, "Work [Notes]")
+for gv in (gn, gp):
+    fixture.build(gv)
+    os.makedirs(os.path.join(gv, "Standups"), exist_ok=True)
+    with open(os.path.join(gv, "Standups", "Standup 2026-12-06.md"), "w") as f_:
+        f_.write("# S\n\n## Today\n\n- a\n")
+for label, argv, extra_env in (
+    ("new-template", ["new", "FromGlobVault", "--template", "Task"], {}),
+    ("daily-append", ["daily-append", "- glob vault"], {"VV_TODAY": "2026-12-06"}),
+):
+    got = bn.run(argv, VV_VAULT=gn, **extra_env)
+    pr = subprocess.run([sys.executable, VV] + argv, capture_output=True,
+                        env=dict(bp.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_VAULT=gp, **extra_env),
+                        timeout=120, cwd=bp.base)
+    want = (pr.returncode, pr.stdout, pr.stderr)
+    check(f"F6[glob-vault-{label}] vault path with brackets works identically in both engines",
+          not bn.started() and got == want and got[0] == 0, (got, want))
+
+if os.name == "posix":
+    b = Box()
+    os.makedirs(os.path.join(b.vault, "Standups"), exist_ok=True)
+    standup_p = os.path.join(b.vault, "Standups", "Standup 2026-12-06.md")
+    with open(standup_p, "w") as f_:
+        f_.write("# S\n\n## Today\n\n- a\n")
+    for p_ in (os.path.join(b.vault, "Hub.md"), os.path.join(b.vault, "Area", "Solo.md"), standup_p):
+        os.chmod(p_, 0o600)
+    b.run(["new", "PrivateNote"])
+    b.run(["prepend", "Area/Solo.md", "- top"])
+    b.run(["append", "Hub.md", "Details", "- sec"])
+    b.run(["daily-append", "- today"], VV_TODAY="2026-12-06")
+    modes = {
+        rel_: stat.S_IMODE(os.stat(os.path.join(b.vault, rel_)).st_mode)
+        for rel_ in ("PrivateNote.md", "Area/Solo.md", "Hub.md", "Standups/Standup 2026-12-06.md")
+    }
+    check("F6[owner-only-0600] native writes create/replace notes with mode 0600 (never widening to 0644)",
+          not b.started() and all(m == 0o600 for m in modes.values()), {k: oct(v) for k, v in modes.items()})
 
 print(f"\n{len(fails)} failures" if fails else "\nALL PASS (native errors)")
 sys.exit(1 if fails else 0)

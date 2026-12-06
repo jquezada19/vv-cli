@@ -6,6 +6,7 @@
 {"argv": ["new", "Hub"], "exit": 1, "files": {}, "id": "new/exists", "served": "native", "stderr": "exists: Hub.md — next: pick another name or edit it\n", "stdin": null, "stdout": ""}
 {"argv": ["new", "../outside"], "exit": 1, "files": {}, "id": "new/escape", "served": "native", "stderr": "escape: path leaves the vault: ../outside.md\n", "stdin": null, "stdout": ""}
 {"argv": ["new", "BadTmpl", "--template", "NoSuch"], "exit": 1, "files": {}, "id": "new/missing-template", "served": "native", "stderr": "not-found: no template matching 'NoSuch' under Templates/\n", "stdin": null, "stdout": ""}
+{"argv": ["new", "BadExt", "--template", "Task.md"], "exit": 1, "files": {}, "id": "new/template-with-ext", "served": "native", "stderr": "not-found: no template matching 'Task.md' under Templates/\n", "stdin": null, "stdout": ""}
 {"argv": ["new"], "exit": 1, "files": {}, "id": "new/arity-0", "served": "native", "stderr": "usage: new PATH [--template NAME] [--KEY VALUE ...]\n", "stdin": null, "stdout": ""}
 {"argv": ["new", "Fresh", "extra"], "exit": 1, "files": {}, "id": "new/extra-positional", "served": "native", "stderr": "usage: new takes PATH, got extra positional 'extra' (quote a multi-word PATH or VALUE) — next: vv new --help\n", "stdin": null, "stdout": ""}
 {"argv": ["new", "Fresh", "--key", "x"], "exit": 1, "files": {}, "id": "new/bad-flag", "served": "native", "stderr": "usage: new takes --KEY VALUE (the flag is the property name), got --key — next: vv new --help\n", "stdin": null, "stdout": ""}

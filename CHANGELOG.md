@@ -24,12 +24,17 @@ a different non-zero exit, or a success that becomes a refusal, is MAJOR.
   `sel="today"|"eof"` metrics), and `new` (flag/property validation,
   vault-containment and `exists:` checks, recursive template matching with
   exact-beats-prefix and subfolder ambiguity refusals, unterminated
-  frontmatter guard, and ordered `--KEY VALUE` application). Deliberate
-  hand-offs remain for CAS conflict retry (deferred to D9), glob
-  metacharacters/leading `.`/`/`/symlinked directories in `new --template`,
-  and glob metacharacters/`/` in `VV_TODAY`. Golden vector split moves from
-  `190 native / 30 hand-off / 0 divergent` (`220` cases across `20` files) to
-  `217 native / 27 hand-off / 0 divergent` (`244` cases across `23` files).
+  frontmatter guard, and ordered `--KEY VALUE` application). Also keeps
+  native atomic writes owner-only (`0600`, matching Python's `mkstemp`),
+  escapes literal vault paths in Python's `glob` lookups (`new`,
+  `daily-append`, `templates`), and defers Python's `new` parent-directory
+  creation until after template validation so refused calls leave no orphan
+  directories. Deliberate hand-offs remain for CAS conflict retry (deferred
+  to D9), glob metacharacters/leading `.`/`/`/symlinked or `.md`-named
+  directories in `new --template`, and glob metacharacters/`/`/non-UTF-8 in
+  `VV_TODAY`. Golden vector split moves from `190 native / 30 hand-off / 0
+  divergent` (`220` cases across `20` files) to `218 native / 27 hand-off / 0
+  divergent` (`245` cases across `23` files).
 - **Stage 1d + 1e native refusals and unknown-command suggestions.** The native
   entry now words section refusals (`not-found: no section`, `ambiguous:` by
   title/prefix/content sha8), `dirty:` pending-journal refusals (exit 4,

@@ -1242,13 +1242,11 @@ def cmd_new(*args):
     fp = contain(path if path.endswith(".md") else path + ".md")
     if os.path.exists(fp):
         die(f"exists: {rel(fp)}", nxt="pick another name or edit it")
-    d = os.path.dirname(fp)
-    if d:
-        os.makedirs(d, exist_ok=True)
     content = ""
     if template:
         import glob
-        hits = sorted(glob.glob(os.path.join(VAULT, "Templates", "**", template + "*.md"), recursive=True))
+        troot = os.path.join(VAULT, "Templates")
+        hits = sorted(glob.glob(os.path.join(glob.escape(troot), "**", template + "*.md"), recursive=True))
         if not hits:
             die(f"not-found: no template matching '{template}' under Templates/")
         exact = [h for h in hits if os.path.basename(h)[:-3] == template]
@@ -1285,6 +1283,9 @@ def cmd_new(*args):
         else:
             fm_lines, eol2 = _fm_add(fm_lines, eol1, eol2, [f"{k}: {v}"])
         content = _fm_join(bom, eol1, fm_lines, eol2, tail, body)
+    d = os.path.dirname(fp)
+    if d:
+        os.makedirs(d, exist_ok=True)
     atomic_write(fp, content)
     out(f"created {rel(fp)}")
 
@@ -1767,7 +1768,7 @@ def cmd_daily_append(text):
         # glob swallows EACCES and would report a false absence — and the
         # next step would create a duplicate of a note that exists
         die("refused: cannot prove today's standup is absent — unreadable: Standups", nxt="vv doctor")
-    hits = sorted(glob.glob(os.path.join(sd, f"*{today}*.md")))
+    hits = sorted(glob.glob(os.path.join(glob.escape(sd), f"*{today}*.md")))
     if not hits:
         die(f"not-found: no standup note for {today} under Standups/",
             nxt=f"vv new {_q(f'Standups/Standup {today}')} --template 'Daily Standup'")
@@ -2513,8 +2514,8 @@ def cmd_unresolved():
 def cmd_templates():
     import glob
     from collections import Counter
-    paths = sorted(glob.glob(os.path.join(VAULT, "Templates/**/*.md"), recursive=True))
     troot = os.path.join(VAULT, "Templates")
+    paths = sorted(glob.glob(os.path.join(glob.escape(troot), "**", "*.md"), recursive=True))
     stems = [os.path.basename(p_)[:-3] for p_ in paths]
     dup = {s for s, n in Counter(stems).items() if n > 1}
     # a stem present in more than one subfolder is marked with its location —

@@ -11,7 +11,7 @@
 use crate::readpath::{self, Outcome};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const BOM: char = '\u{feff}';
@@ -230,6 +230,7 @@ fn atomic_write_opts(
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp)
         {
             Ok(f) => break f,
@@ -731,7 +732,8 @@ fn cmd_append(vault: &Path, args: &[String]) -> Outcome {
         match readpath::find_sec(&lines, &secs, sid) {
             Ok((s, _kind)) => {
                 // Delegates to appendsec under the canonical section id on one
-                // guarded snapshot (mirrors cmd_append in src/vv_impl.py).
+                // guarded snapshot (mirrors cmd_append in src/vv_impl.py; a CAS
+                // conflict hands off to python until D9 replaces silent retry).
                 let sec_id = s.id.clone();
                 let _ = readpath::SEL_KIND.set("id");
                 let mut ins = s.end;
@@ -932,8 +934,11 @@ fn cmd_daily_append(vault: &Path, args: &[String]) -> Outcome {
     }
     let t0 = std::time::Instant::now();
     let text_arg = &args[0];
-    let today = match std::env::var("VV_TODAY") {
-        Ok(v) if !v.is_empty() => v,
+    let today = match std::env::var_os("VV_TODAY") {
+        Some(v) if !v.is_empty() => match v.into_string() {
+            Ok(s) => s,
+            Err(_) => return Outcome::Fallback,
+        },
         _ => match std::process::Command::new("date").arg("+%Y-%m-%d").output() {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
             _ => return Outcome::Fallback,
@@ -951,7 +956,11 @@ fn cmd_daily_append(vault: &Path, args: &[String]) -> Outcome {
                 let Some(name) = os.to_str() else {
                     return Outcome::Fallback;
                 };
-                if !name.starts_with('.') && name.ends_with(".md") && name.contains(&today) {
+                if !name.starts_with('.')
+                    && name
+                        .strip_suffix(".md")
+                        .is_some_and(|stem| stem.contains(&today))
+                {
                     hits.push(sd.join(name));
                 }
             }
@@ -1080,18 +1089,24 @@ fn walk_templates(dir: &Path, tmpl: &str, out: &mut Vec<PathBuf>) -> bool {
         let Ok(ft) = entry.file_type() else {
             return false;
         };
+        let matches = name
+            .strip_suffix(".md")
+            .is_some_and(|stem| stem.starts_with(tmpl));
         if ft.is_symlink() {
             if p.is_dir() {
                 return false; // symlinked dir inside Templates: let python handle cycles
             }
-            if name.starts_with(tmpl) && name.ends_with(".md") {
+            if matches {
                 out.push(p);
             }
         } else if ft.is_dir() {
+            if matches {
+                return false; // dir named `<tmpl>*.md` is a glob hit in python
+            }
             if !walk_templates(&p, tmpl, out) {
                 return false;
             }
-        } else if name.starts_with(tmpl) && name.ends_with(".md") {
+        } else if matches {
             out.push(p);
         }
     }

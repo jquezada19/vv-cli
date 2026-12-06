@@ -326,6 +326,7 @@ CASES["new"] = [
     ("exists", ["new", "Hub"], None),
     ("escape", ["new", "../outside"], None),
     ("missing-template", ["new", "BadTmpl", "--template", "NoSuch"], None),
+    ("template-with-ext", ["new", "BadExt", "--template", "Task.md"], None),
     ("arity-0", ["new"], None),
     ("extra-positional", ["new", "Fresh", "extra"], None),
     ("bad-flag", ["new", "Fresh", "--key", "x"], None),

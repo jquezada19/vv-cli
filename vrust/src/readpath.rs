@@ -1151,9 +1151,14 @@ pub fn log_metrics(op: &str, t0: std::time::Instant, out_bytes: usize, cf: u64, 
     if let Some(k) = REF_KIND.get() {
         sel_field.push_str(&format!(", \"ref\": \"{}\"", k));
     }
+    let cf_field = if cf > 0 {
+        format!(", \"cf_bytes\": {}", cf)
+    } else {
+        String::new()
+    };
     let rec = format!(
-        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": 0, \"cf_bytes\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}{}}}\n",
-        ts, op, ms, out_bytes, cf, env!("CARGO_PKG_VERSION"), src_field, sel_field);
+        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": 0{}, \"engine\": \"native\", \"ver\": \"{}\"{}{}}}\n",
+        ts, op, ms, out_bytes, cf_field, env!("CARGO_PKG_VERSION"), src_field, sel_field);
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(rec.as_bytes());
