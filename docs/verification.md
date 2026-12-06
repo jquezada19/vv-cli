@@ -34,14 +34,14 @@ other mismatch is reported.
 
 Three instruments measure the port from two engines to one:
 
-- **Golden vectors** (`tests/golden/`): 220 recorded cases of what Python
+- **Golden vectors** (`tests/golden/`): 244 recorded cases of what Python
   answers. Each is marked `native` (the binary must give the same bytes with
   no interpreter started), `handoff` (the binary must hand the call to Python
-  untouched) or a recorded divergence. Current split: 190 native, 30 hand-off,
+  untouched) or a recorded divergence. Current split: 217 native, 27 hand-off,
   0 divergent. Both directions are enforced, and the marking is generated from
   observed behaviour, so porting a case means implementing it, regenerating
   and reviewing the change.
-- **A mutation runner** (`bench/mutate.py`), run separately from the gate: 66
+- **A mutation runner** (`bench/mutate.py`), run separately from the gate: 73
   single-line breakages of the engines' guards, each of which must turn a
   named check red. A guard that can be removed with the suite still green is
   the finding.

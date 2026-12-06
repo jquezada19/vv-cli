@@ -98,7 +98,7 @@ pub fn py_space(c: char) -> bool {
 
 /// python's `_is_flag`: a dash-led token of two or more characters with no
 /// whitespace in it (a markdown bullet `- text` is text, not a flag).
-fn is_flag(tok: &str) -> bool {
+pub fn is_flag(tok: &str) -> bool {
     tok.starts_with('-') && tok.chars().count() > 1 && !tok.chars().any(py_space)
 }
 
@@ -122,6 +122,8 @@ fn spec(cmd: &str) -> Option<(usize, Option<usize>, &'static [&'static str])> {
         "patch" => (3, Some(3), &["NOTE", "SEC", "SHA8"]),
         "append" => (2, Some(3), &["NOTE", "TEXT"]),
         "appendsec" => (3, Some(3), &["NOTE", "SEC", "TEXT"]),
+        "prepend" => (2, Some(2), &["NOTE", "TEXT"]),
+        "daily-append" => (1, Some(1), &["TEXT"]),
         "set" => (3, Some(3), &["NOTE", "KEY", "VALUE"]),
         "unset" => (2, Some(2), &["NOTE", "KEY"]),
         "orphans" => (0, Some(1), &[]),
@@ -143,7 +145,7 @@ fn surplus_slot(ops: &[&str], args: &[String]) -> bool {
 
 /// python's `_next_from_table`: the caller's own operands, quoted, in the
 /// slots they filled; placeholders for the rest.
-fn next_from_table(cmd: &str, ops: &[&str], args: &[String]) -> String {
+pub fn next_from_table(cmd: &str, ops: &[&str], args: &[String]) -> String {
     if ops.is_empty() {
         return format!("vv {}", cmd);
     }

@@ -14,6 +14,22 @@ a different non-zero exit, or a success that becomes a refusal, is MAJOR.
 
 ### Changed
 
+- **Stage 1f native write forms (`append NOTE SEC TEXT`, `prepend`,
+  `daily-append`, `new`).** The native entry now serves 3-operand section
+  appends (delegating under the canonical outline ID and logging
+  `op="appendsec", sel="id"`, eliminating the Python hand-off bucket for
+  3-arg `append`), `prepend` (preserving BOM, CRLF, and closing `---` without
+  a trailing newline), `daily-append` (Today H2 including H3 sub-headings,
+  EOF fallback, CRLF preservation, unreadable `Standups/` refusal, and
+  `sel="today"|"eof"` metrics), and `new` (flag/property validation,
+  vault-containment and `exists:` checks, recursive template matching with
+  exact-beats-prefix and subfolder ambiguity refusals, unterminated
+  frontmatter guard, and ordered `--KEY VALUE` application). Deliberate
+  hand-offs remain for CAS conflict retry (deferred to D9), glob
+  metacharacters/leading `.`/`/`/symlinked directories in `new --template`,
+  and glob metacharacters/`/` in `VV_TODAY`. Golden vector split moves from
+  `190 native / 30 hand-off / 0 divergent` (`220` cases across `20` files) to
+  `217 native / 27 hand-off / 0 divergent` (`244` cases across `23` files).
 - **Stage 1d + 1e native refusals and unknown-command suggestions.** The native
   entry now words section refusals (`not-found: no section`, `ambiguous:` by
   title/prefix/content sha8), `dirty:` pending-journal refusals (exit 4,

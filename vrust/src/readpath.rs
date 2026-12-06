@@ -668,7 +668,7 @@ fn within(vault: &Path, full: &[u8]) -> bool {
 /// python's `contain` for a TYPED reference: the joined path, or `None` when
 /// it leaves the vault. Unlike `contain` above, a path that does not exist is
 /// judged by where it would be.
-fn typed(vault: &Path, rel: &str) -> Option<PathBuf> {
+pub fn typed(vault: &Path, rel: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let full = if rel.starts_with('/') {
         PathBuf::from(rel)
