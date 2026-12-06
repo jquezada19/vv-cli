@@ -887,7 +887,14 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("search") => cmd_search(&args[1..], &orig),
         Some("linkscan") => cmd_linkscan(&args[1..]),
-        Some(_) => exec_python(&orig), // every other vv command is python's
+        Some(cmd) => {
+            if readpath::GLOBAL_FLAG.get().is_none() {
+                if let Some(readpath::Outcome::Done(code)) = err::unknown_cmd(cmd) {
+                    exit(code);
+                }
+            }
+            exec_python(&orig); // every other vv command is python's
+        }
         None => {
             // Byte-identical to python's bare-invocation line (pinned by test).
             eprintln!("usage: vv COMMAND [ARGS] — next: vv --help for the command list");

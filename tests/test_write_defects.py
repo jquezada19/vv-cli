@@ -237,8 +237,9 @@ if NATIVE_ONLY is not None:
     src = BOM + "---\nk: v\n---\n# H\n"
     e.fresh({"N.md": src})
     rc, out, err = e.run("patch", "N.md", "H0", h0_hash(e, "N.md") or "0", stdin="gone\n")
-    check("X2 native declines the BOM frontmatter patch, never writes it",
-          rc != 0 and "vv.py" in err and e.get("N.md") == src, (rc, err, repr(e.get("N.md"))))
+    check("X2 native refuses the BOM frontmatter patch directly, never writes it",
+          rc == 1 and err.startswith("refused: H0 contains frontmatter") and "vv.py" not in err and e.get("N.md") == src,
+          (rc, err, repr(e.get("N.md"))))
     e.fresh({"A.md": "alpha\n"})
     rc, out, err = e.run("search", "alpha", "--k", "banana")
     check("X3 native declines a non-numeric --k, never defaults it", rc != 0 and "vv.py" in err and out == "", (rc, out, err))

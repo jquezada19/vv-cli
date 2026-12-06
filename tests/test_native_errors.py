@@ -110,7 +110,8 @@ got = b.run(["read", "Hub.md", "H2"])
 check("A3 (control) a well-formed read is still served", got[0] == 0 and not b.started(), got)
 b = Box()
 got = b.run(["read", "Hub.md", "H1", "H2"])
-check("A4 (control) a three-operand refusal that is not arity still hands off", b.started() and got[0] == 42, got)
+check("A4 (stage 1d) a three-operand read selector refusal is answered natively with python's bytes",
+      not b.started() and got == oracle(b, ["read", "Hub.md", "H1", "H2"]), got)
 
 # ---- B: arity across the table, differentially ----
 # Every command, every operand count from 0 to 5, several operand shapes. The
@@ -437,7 +438,7 @@ if os.path.isdir(shout):                       # a case-insensitive volume: the 
                        env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", **e), timeout=120, cwd=b.base)
     got = b.run(["patch", "../x", "H1", "deadbeef"], stdin=b"x", **e)
     check("R10 a pending journal is found under python's key for the vault as spelled, before any resolver refusal",
-          r.returncode == 4 and b.started() and got[0] == 42, (r.returncode, r.stderr, got))
+          r.returncode == 4 and not b.started() and got == (4, b"", r.stderr), (r.returncode, r.stderr, got))
 else:
     print("PASS R10 (skipped: this volume is case-sensitive, the two keys cannot differ)")
 
@@ -698,6 +699,233 @@ if os.name == "posix":
           r.returncode == 1 and r.stderr.startswith(b"io: could not read the replacement body") and not b.started()
           and open(os.path.join(b.vault, "Hub.md"), "rb").read() == fixture.NOTES["Hub.md"].encode(),
           (r.returncode, r.stdout, r.stderr))
+
+# ---- D: stage 1d refusals (dirty, utf8, unreadable, find_sec, patch, set/unset, read, show) ----
+# D1: dirty gate (exit 4), dotfile filtering, lexicographic order, empty VV_JOURNAL_ROOT
+for argv in (["set", "Area/Solo.md", "status", "done"], ["unset", "Area/Solo.md", "status"],
+             ["append", "Area/Solo.md", "x"], ["appendsec", "Hub.md", "H2", "x"],
+             ["patch", "Hub.md", "H2", "00000000"]):
+    b = Box()
+    jroot = os.path.join(b.base, "journals")
+    vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
+    jdir = os.path.join(jroot, vkey)
+    os.makedirs(os.path.join(jdir, ".dot-ignored"))
+    got = b.run(argv, stdin=b"x\n", VV_JOURNAL_ROOT=jroot)
+    check(f"D1a[{argv[0]}] dotfile in journal dir does not trigger dirty gate",
+          got[0] != 4 and not b.started(), got)
+    os.makedirs(os.path.join(jdir, "z-later"))
+    os.makedirs(os.path.join(jdir, "a-first"))
+    want_r = subprocess.run([sys.executable, VV] + argv, input=b"x\n", capture_output=True,
+                            env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot),
+                            timeout=120, cwd=b.base)
+    want = (want_r.returncode, want_r.stdout, want_r.stderr)
+    got = b.run(argv, stdin=b"x\n", VV_JOURNAL_ROOT=jroot)
+    check(f"D1b[{argv[0]}] pending journal is refused natively (exit 4) naming lexicographically first entry",
+          not b.started() and got == want and got[0] == 4 and b"a-first" in got[2], (got, want))
+
+# set bad-key runs BEFORE dirty gate (python order)
+b = Box()
+jroot = os.path.join(b.base, "journals")
+vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
+os.makedirs(os.path.join(jroot, vkey, "pending"))
+got = b.run(["set", "Area/Solo.md", "a=b", "c"], VV_JOURNAL_ROOT=jroot)
+want_r = subprocess.run([sys.executable, VV, "set", "Area/Solo.md", "a=b", "c"], capture_output=True,
+                        env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot),
+                        timeout=120, cwd=b.base)
+check("D1c set bad-key refusal outranks dirty gate natively",
+      not b.started() and got == (want_r.returncode, want_r.stdout, want_r.stderr) and got[0] == 1, got)
+
+# empty VV_JOURNAL_ROOT falls back to HOME/.cache/vv/journals like python
+b = Box()
+vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
+os.makedirs(os.path.join(b.home, ".cache", "vv", "journals", vkey, "home-j"))
+got = b.run(["set", "Area/Solo.md", "status", "done"], VV_JOURNAL_ROOT="")
+check("D1d empty VV_JOURNAL_ROOT uses HOME cache dir like python",
+      not b.started() and got[0] == 4 and b"home-j" in got[2], got)
+
+# glob metacharacters in VV_JOURNAL_ROOT: native gate, python gate, and doctor agree
+b = Box()
+jroot_glob = os.path.join(b.base, "journals[old]")
+vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
+os.makedirs(os.path.join(jroot_glob, vkey, "glob-j"))
+got = b.run(["set", "Area/Solo.md", "status", "done"], VV_JOURNAL_ROOT=jroot_glob)
+want_r = subprocess.run([sys.executable, VV, "set", "Area/Solo.md", "status", "done"], capture_output=True,
+                        env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot_glob),
+                        timeout=120, cwd=b.base)
+doc_r = subprocess.run([sys.executable, VV, "doctor"], capture_output=True,
+                       env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot_glob),
+                       timeout=120, cwd=b.base)
+check("D1e VV_JOURNAL_ROOT with glob metacharacters blocks both engines and is visible to doctor",
+      not b.started() and got == (want_r.returncode, want_r.stdout, want_r.stderr) and got[0] == 4
+      and b"glob-j" in got[2] and doc_r.returncode == 4 and b"glob-j" in doc_r.stdout, (got, doc_r.returncode, doc_r.stdout))
+
+# D2: utf8 exit 5 across every CPython UTF-8 error class
+UTF8_CASES = [
+    ("start-ff", b"# ok\n\xff\n"),
+    ("start-80", b"# ok\n\x80\n"),
+    ("overlong-c0", b"# ok\n\xc0\xaf\n"),
+    ("trunc-2", b"# ok\n\xc2"),
+    ("bad-cont-2", b"# ok\n\xc2 "),
+    ("trunc-3-1", b"# ok\n\xe2"),
+    ("trunc-3-2", b"# ok\n\xe2\x82"),
+    ("overlong-e0", b"# ok\n\xe0\x80\xaf"),
+    ("surrogate-ed", b"# ok\n\xed\xa0\x80"),
+    ("trunc-surrogate-ed", b"# ok\n\xed\xa0"),
+    ("bad-cont-3", b"# ok\n\xe2\x82 "),
+    ("trunc-4-1", b"# ok\n\xf0"),
+    ("trunc-4-2", b"# ok\n\xf0\x9f"),
+    ("trunc-4-3", b"# ok\n\xf0\x9f\x98"),
+    ("overlong-f0", b"# ok\n\xf0\x80\x80\x80"),
+    ("out-of-range-f4", b"# ok\n\xf4\x90\x80\x80"),
+    ("bad-cont-4", b"# ok\n\xf0\x9f\x20\x80"),
+]
+for label, raw in UTF8_CASES:
+    b = Box()
+    with open(os.path.join(b.vault, "BadUtf8.md"), "wb") as f_:
+        f_.write(raw)
+    want = oracle(b, ["outline", "BadUtf8.md"])
+    got = b.run(["outline", "BadUtf8.md"])
+    check(f"D2a[{label}] utf8 exit 5 matches CPython byte-for-byte natively",
+          not b.started() and got == want and got[0] == 5, (got, want))
+
+for cmd_argv in (["head", "BadUtf8.md"], ["read", "BadUtf8.md", "H1"], ["show", "BadUtf8.md"],
+                 ["links", "BadUtf8.md"], ["set", "BadUtf8.md", "k", "v"], ["unset", "BadUtf8.md", "k"],
+                 ["append", "BadUtf8.md", "x"], ["appendsec", "BadUtf8.md", "H1", "x"],
+                 ["patch", "BadUtf8.md", "H1", "00000000"]):
+    b = Box()
+    with open(os.path.join(b.vault, "BadUtf8.md"), "wb") as f_:
+        f_.write(b"# bad\n\xff\n")
+    want = oracle(b, cmd_argv)
+    got = b.run(cmd_argv, stdin=b"x\n")
+    check(f"D2b[{cmd_argv[0]}] utf8 exit 5 answered natively",
+          not b.started() and got == want and got[0] == 5, (got, want))
+
+if os.name == "posix" and os.geteuid() != 0:
+    b = Box()
+    p_ = os.path.join(b.vault, "NoRead.md")
+    with open(p_, "w") as f_:
+        f_.write("# secret\n")
+    os.chmod(p_, 0)
+    try:
+        want = oracle(b, ["outline", "NoRead.md"])
+        got = b.run(["outline", "NoRead.md"])
+        check("D2c permission denied on note read is refused natively with python's bytes",
+              not b.started() and got == want and got[0] == 1, (got, want))
+    finally:
+        os.chmod(p_, 0o644)
+
+# D3: section refusals (including py_repr quotes, sha8 ambiguity, non-ASCII handoff),
+# patch stale metrics, U+001C block scalar parity
+b = Box()
+with open(os.path.join(b.vault, "SecEdge.md"), "w") as f_:
+    f_.write("---\nblock: |\x1c\n  line1\n---\n\n# A\n\n## It's dup\n\nsame\n\n## It's dup\n\nsame\n\n## Caf\u00e9\n\nx\n\n## Caf\u00e9\n\ny\n")
+# quotes in py_repr ("It's dup" uses double quotes in Python repr)
+want = oracle(b, ["read", "SecEdge.md", "It's dup"])
+got = b.run(["read", "SecEdge.md", "It's dup"])
+check("D3a ambiguous section with single quote uses Python double-quote repr natively",
+      not b.started() and got == want and b'"It\'s dup"' in got[2], (got, want))
+# identical content sha8 ambiguity
+rc_o, out_o, _ = b.run(["outline", "SecEdge.md"])
+dup_sha = [l.split("\t")[-1] for l in out_o.decode().splitlines() if l.startswith("H2\t")][0]
+want = oracle(b, ["read", "SecEdge.md", "--hash", dup_sha])
+got = b.run(["read", "SecEdge.md", "--hash", dup_sha])
+check("D3b ambiguous content sha8 refused natively with python's bytes",
+      not b.started() and got == want and b"have content sha8" in got[2], (got, want))
+# non-ASCII ambiguous title safely hands off (py_repr returns None)
+got = b.run(["read", "SecEdge.md", "Caf\u00e9"])
+check("D3c non-ASCII ambiguous section hands off cleanly to python",
+      b.started() and got[0] == 42, got)
+# U+001C after block scalar marker `|` is refused natively just like python
+if os.path.exists(b.mark):
+    os.remove(b.mark)
+want = oracle(b, ["set", "SecEdge.md", "block", "new"])
+got = b.run(["set", "SecEdge.md", "block", "new"])
+check("D3d block scalar with trailing U+001C is refused natively",
+      not b.started() and got == want and got[0] == 1 and b"multi-line/block" in got[2], (got, want))
+
+# colon-bearing key with block scalar (`foo:bar: |`): both engines refuse unset, note untouched
+b_col = Box()
+col_body = "---\nfoo:bar: |\n  line1\n  line2\n---\n# C\n"
+with open(os.path.join(b_col.vault, "Col.md"), "w") as f_:
+    f_.write(col_body)
+want = oracle(b_col, ["unset", "Col.md", "foo:bar"])
+got = b_col.run(["unset", "Col.md", "foo:bar"])
+check("D3f unset on colon-bearing block scalar refused identically by both engines",
+      not b_col.started() and got == want and got[0] == 1 and b"multi-line/block" in got[2]
+      and open(os.path.join(b_col.vault, "Col.md")).read() == col_body, (got, want))
+
+# U+001C whitespace in heading delimiter & title trimming matches python (no wrong-section write)
+b_ws = Box()
+ws_body = "#\x1cAlpha\n\nbody\n\n## Title\n\none\n\n## Title\x1c\n\ntwo\n"
+with open(os.path.join(b_ws.vault, "Ws.md"), "w") as f_:
+    f_.write(ws_body)
+want = oracle(b_ws, ["read", "Ws.md", "Alpha"])
+got = b_ws.run(["read", "Ws.md", "Alpha"])
+check("D3g heading separated by U+001C matches python natively",
+      not b_ws.started() and got == want and got[0] == 0, (got, want))
+want = oracle(b_ws, ["appendsec", "Ws.md", "Title\x1c", "- x"])
+got = b_ws.run(["appendsec", "Ws.md", "Title\x1c", "- x"])
+check("D3h Title vs Title+U+001C is ambiguous in both engines (never writes wrong section)",
+      not b_ws.started() and got == want and got[0] == 1 and b"ambiguous:" in got[2]
+      and open(os.path.join(b_ws.vault, "Ws.md")).read() == ws_body, (got, want))
+
+# patch stale / H0 / utf8 / section-miss metrics row parity with python (cf_bytes + sel preserved)
+def metrics_norm(row):
+    return {k: v for k, v in row.items() if k not in ("ts", "ms", "engine", "fb")}
+
+for label, argv, stdin_b in (
+    ("patch-stale", ["patch", "Hub.md", "H2", "00000000"], b"x\n"),
+    ("patch-h0", ["patch", "Hub.md", "H0", "69e4e87e"], b"x\n"),
+    ("read-sec-miss", ["read", "Hub.md", "Nope"], b""),
+    ("unset-no-key", ["unset", "Area/Solo.md", "nope"], b""),
+):
+    bn, bp = Box(metrics=True), Box(metrics=True)
+    got = bn.run(argv, stdin=stdin_b)
+    py_env = dict(bp.env, VV_ENGINE="python")
+    py_env.pop("VV_NO_METRICS", None)
+    subprocess.run([sys.executable, VV] + argv, input=stdin_b, capture_output=True, env=py_env, timeout=120, cwd=bp.base)
+    rn, rp = (bn.rows() or [{}])[-1], (bp.rows() or [{}])[-1]
+    check(f"D3e[{label}] refusal metrics row matches python (cf_bytes, sel, out_bytes, kind, exit)",
+          not bn.started() and metrics_norm(rn) == metrics_norm(rp) and rn.get("engine") == "native",
+          (rn, rp))
+
+# ---- E: stage 1e unknown command with difflib / alias suggestions ----
+for label, argv in (("difflib typo", ["outlne"]), ("substring", ["outlin"]),
+                    ("alias journal", ["journal"]), ("uppercase no hint", ["OUTLINE"]),
+                    ("no match", ["zzzzzz"]), ("slash typo", ["foo/outlne"]),
+                    ("control char", ["bad\x01cmd"]), ("separator", ["a \u2014 next: b"])):
+    b = Box()
+    want = oracle(b, argv)
+    got = b.run(argv)
+    check(f"E1[{label}] unknown command answered natively with python's exact bytes",
+          not b.started() and got == want and got[0] == 1, (got, want))
+
+b = Box()
+want = oracle(b, ["caf\u00e9"])
+got = b.run(["caf\u00e9"])
+check("E2 non-ASCII unknown command answered natively with python's exact bytes",
+      not b.started() and got == want and got[0] == 1, (got, want))
+b = Box()
+got = b.run(["--limit", "2", "outlne"])
+check("E3 unknown command with global flag hands off cleanly to python", b.started() and got[0] == 42, got)
+b = Box(metrics=True)
+b.run(["outlne"])
+rows = b.rows()
+check("E4 unknown command logs usage error row natively",
+      len(rows) == 1 and (rows[0].get("op"), rows[0].get("exit"), rows[0].get("kind"), rows[0].get("engine"))
+      == ("outlne", 1, "usage", "native"), rows)
+# E5: quotes, backslashes, newlines, control chars in unknown op stay valid JSON and round-trip
+for label, bad_op in (("quotes", 'read "My Note" H1'), ("backslash", r"bad\cmd"),
+                      ("newline", "bad\ncmd"), ("control", "bad\x01cmd")):
+    b = Box(metrics=True)
+    b.run([bad_op])
+    try:
+        rows = b.rows()
+        ok_json = len(rows) == 1 and rows[0].get("op") == bad_op
+    except json.JSONDecodeError as ex:
+        rows, ok_json = repr(ex), False
+    check(f"E5[{label}] unknown command op is valid JSON and round-trips in metrics",
+          not b.started() and ok_json, rows)
 
 print(f"\n{len(fails)} failures" if fails else "\nALL PASS (native errors)")
 sys.exit(1 if fails else 0)

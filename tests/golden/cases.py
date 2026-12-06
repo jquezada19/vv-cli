@@ -301,6 +301,14 @@ _extend("tags", [
     ("limit-zero", ["tags", "--limit", "0"], None),
     ("vault-missing-value", ["tags", "--vault"], None),
 ])
+CASES["unknown"] = [
+    ("typo-difflib", ["outlne"], None),
+    ("substring", ["outlin"], None),
+    ("alias-journal", ["journal"], None),
+    ("uppercase-no-hint", ["OUTLINE"], None),
+    ("no-match", ["zzzzzz"], None),
+    ("slash-typo", ["foo/outlne"], None),
+]
 
 # Inputs on which the python engine itself dies in a traceback today. They are
 # defects, not answers, so they are not golden cases; the generator checks each

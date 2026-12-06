@@ -1,13 +1,10 @@
-// Native read path: outline / read SEC / head / resolve — E2 experiment 2026-08-27.
+// Native read path: outline / read SEC / head / resolve.
 //
-// PARITY STRATEGY: this module implements ONLY the happy path, ported
-// line-for-line from vv_impl.py (parse/fence_mask/fm_bounds/find_sec/sec_text/
-// sha8/read_raw/resolve). On ANYTHING unusual — name miss, ambiguity, section
-// miss, non-UTF-8, path escape, io error — it returns Fallback and main()
-// execs the Python implementation, which stays the authority for the error
-// grammar, did-you-mean suggestions (difflib is not exactly portable), and
-// exit codes. The exceptions are the refusals this entry words itself through
-// err.rs, each byte-identical to python's and pinned in tests/golden/.
+// Ported from vv_impl.py (parse/fence_mask/fm_bounds/find_sec/sec_text/sha8/
+// read_raw/resolve). Refusals ported through Stage 1e (arity, resolve,
+// read_raw, read flags, find_sec, unknown command) are worded natively via
+// err.rs, byte-identical to python and pinned in tests/golden/; unported paths
+// return Fallback and main() execs the Python implementation.
 #![allow(dead_code)]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,7 +164,7 @@ pub fn fence_mask(lines: &[&str], start: usize) -> Vec<bool> {
             Some((mc, mn)) => {
                 masked[i] = true;
                 if let Some((ch, n, info)) = m {
-                    if ch == mc && n >= mn && info.trim().is_empty() {
+                    if ch == mc && n >= mn && info.trim_matches(crate::err::py_space).is_empty() {
                         marker = None;
                     }
                 }
@@ -196,7 +193,7 @@ pub fn heading(l: &str) -> Option<(usize, &str)> {
     let rest = &l[n..];
     let mut ch = rest.chars();
     match ch.next() {
-        Some(c) if c.is_whitespace() && c != '\n' => Some((n, ch.as_str())),
+        Some(c) if crate::err::py_space(c) && c != '\n' => Some((n, ch.as_str())),
         _ => None,
     }
 }
@@ -214,7 +211,7 @@ pub fn parse(text: &str) -> (Vec<&str>, Vec<Sec>) {
             continue;
         }
         if let Some((lvl, t)) = heading(l) {
-            heads.push((i, lvl, t.trim().to_string()));
+            heads.push((i, lvl, t.trim_matches(crate::err::py_space).to_string()));
         }
     }
     let first = heads.first().map_or(lines.len(), |h| h.0);
@@ -245,19 +242,36 @@ pub fn sec_text(lines: &[&str], s: &Sec) -> String {
 // find_sec: one total order, mirroring vv_impl.py's _match_sec —
 // id -> (preamble) -> exact title -> content sha8 -> unique title prefix.
 // Ok carries the SECTION and the TIER that answered (the metrics row's
-// selector). Any miss — nothing matched, or a tier matched more than once —
-// returns Err and the caller falls back so python emits the one canonical
-// refusal, which is the only place the two reasons are told apart.
-pub struct Miss;
+// selector). Err distinguishes NotFound from Ambiguous (with the matching tier
+// and sections) so find_sec_or_die can emit python's canonical refusal text.
+pub enum SecMiss<'a> {
+    NotFound,
+    Ambiguous {
+        kind: &'static str,
+        matches: Vec<&'a Sec>,
+    },
+}
 
 // Below this a prefix selects almost anything, so it is never tried.
 const PREFIX_MIN: usize = 3;
+
+/// python's `_sec_hint`: trimmed (including U+001C..U+001F), with leading `#`
+/// stripped and re-trimmed.
+pub fn sec_hint(sid: &str) -> String {
+    let mut want = sid.trim_matches(crate::err::py_space);
+    if want.starts_with('#') {
+        want = want
+            .trim_start_matches('#')
+            .trim_matches(crate::err::py_space);
+    }
+    want.to_string()
+}
 
 pub fn find_sec<'a>(
     lines: &[&str],
     secs: &'a [Sec],
     sid: &str,
-) -> Result<(&'a Sec, &'static str), Miss> {
+) -> Result<(&'a Sec, &'static str), SecMiss<'a>> {
     find_sec_opts(lines, secs, sid, false)
 }
 
@@ -269,7 +283,7 @@ pub fn find_sec_opts<'a>(
     secs: &'a [Sec],
     sid: &str,
     hash_only: bool,
-) -> Result<(&'a Sec, &'static str), Miss> {
+) -> Result<(&'a Sec, &'static str), SecMiss<'a>> {
     if !hash_only {
         for s in secs {
             if s.id == sid {
@@ -277,10 +291,7 @@ pub fn find_sec_opts<'a>(
             }
         }
     }
-    let mut want = sid.trim().to_string();
-    if want.starts_with('#') {
-        want = want.trim_start_matches('#').trim().to_string();
-    }
+    let want = sec_hint(sid);
     let wl = want.to_lowercase();
     if !hash_only {
         if wl == "(preamble)" || wl == "preamble" {
@@ -288,14 +299,14 @@ pub fn find_sec_opts<'a>(
                 .iter()
                 .find(|s| s.title == "(preamble)" || s.id == "H0")
                 .map(|s| (s, "preamble"))
-                .ok_or(Miss);
+                .ok_or(SecMiss::NotFound);
         }
         let matches: Vec<&Sec> = secs
             .iter()
-            .filter(|s| s.title.trim().to_lowercase() == wl)
+            .filter(|s| s.title.trim_matches(crate::err::py_space).to_lowercase() == wl)
             .collect();
         if !matches.is_empty() {
-            return only(&matches, "title");
+            return only(matches, "title");
         }
     }
     // sha8 sits BELOW exact title: a heading that happens to be 8 hex
@@ -306,14 +317,19 @@ pub fn find_sec_opts<'a>(
             .filter(|s| sha8(&sec_text(lines, s)) == wl)
             .collect();
         if !hits.is_empty() {
-            return only(&hits, "sha8");
+            return only(hits, "sha8");
         }
     }
     let n = want.chars().count();
     if !hash_only && n >= PREFIX_MIN {
         let hits: Vec<&Sec> = secs
             .iter()
-            .filter(|s| s.title.trim().to_lowercase().starts_with(&wl))
+            .filter(|s| {
+                s.title
+                    .trim_matches(crate::err::py_space)
+                    .to_lowercase()
+                    .starts_with(&wl)
+            })
             .collect();
         if !hits.is_empty() {
             // a token that ends at a word break outranks one stopping
@@ -323,49 +339,210 @@ pub fn find_sec_opts<'a>(
             let whole: Vec<&Sec> = hits
                 .iter()
                 .copied()
-                .filter(|s| ends_at_break(s.title.trim(), &want))
+                .filter(|s| ends_at_break(s.title.trim_matches(crate::err::py_space), &want))
                 .collect();
             if whole.len() == 1 {
                 return Ok((whole[0], "prefix"));
             }
-            return only(&hits, "prefix");
+            return only(hits, "prefix");
         }
     }
-    Err(Miss)
+    Err(SecMiss::NotFound)
 }
 
-// read's flag-spelled SEC operand as (selector, hash_only), mirroring
-// _peel_read_flags in vv_impl.py -- but only its ACCEPTING half: every
-// refusal (an unknown flag, a missing or non-hex value, two selectors) is
-// None here, so python emits the one canonical usage text.
-fn peel_read(args: &[String]) -> Option<(String, bool)> {
-    let (name, val) = match args.len() {
-        2 => {
-            let (n, v) = args[1].split_once('=')?;
-            (n.to_string(), v.to_string())
+/// Resolve a section or emit python's canonical `ambiguous:` / `not-found:`
+/// refusal (`find_sec` in src/vv_impl.py).
+pub fn find_sec_or_die<'a>(
+    lines: &[&str],
+    secs: &'a [Sec],
+    sid: &str,
+    ref_: &str,
+    op: &str,
+    hash_only: bool,
+) -> Result<(&'a Sec, &'static str), Outcome> {
+    match find_sec_opts(lines, secs, sid, hash_only) {
+        Ok((s, tier)) => {
+            let _ = SEL_KIND.set(tier);
+            Ok((s, tier))
         }
-        3 => (args[1].clone(), args[2].clone()),
-        _ => return None,
-    };
-    if val.is_empty() {
-        return None;
+        Err(SecMiss::Ambiguous { kind, matches }) => {
+            let want = sec_hint(sid);
+            let ids: Vec<&str> = matches.iter().map(|m| m.id.as_str()).collect();
+            let ids_s = ids.join(", ");
+            let msg = match kind {
+                "sha8" => format!(
+                    "ambiguous: {} sections have content sha8 {} ({})",
+                    matches.len(),
+                    want.to_lowercase(),
+                    ids_s
+                ),
+                "prefix" => {
+                    let Some(r) = crate::err::py_repr(&want) else {
+                        return Err(Outcome::Fallback);
+                    };
+                    format!(
+                        "ambiguous: {} sections match {} ({})",
+                        matches.len(),
+                        r,
+                        ids_s
+                    )
+                }
+                _ => {
+                    let Some(r) = crate::err::py_repr(&want) else {
+                        return Err(Outcome::Fallback);
+                    };
+                    format!(
+                        "ambiguous: {} sections are titled {} ({})",
+                        matches.len(),
+                        r,
+                        ids_s
+                    )
+                }
+            };
+            let nxt = format!("vv outline {}", crate::err::q(ref_, "NOTE"));
+            Err(crate::err::die(op, &msg, Some(&nxt), 1))
+        }
+        Err(SecMiss::NotFound) => {
+            let nxt = format!("vv outline {}", crate::err::q(ref_, "NOTE"));
+            Err(crate::err::die(
+                op,
+                &format!("not-found: no section {}", sid),
+                Some(&nxt),
+                1,
+            ))
+        }
     }
-    let hash_only = match name.as_str() {
-        "--section" => false,
-        "--hash" => true,
-        _ => return None,
-    };
-    if hash_only && !(val.len() == 8 && val.chars().all(|c| c.is_ascii_hexdigit())) {
-        return None;
-    }
-    Some((val, hash_only))
 }
 
-fn only<'a>(hits: &[&'a Sec], kind: &'static str) -> Result<(&'a Sec, &'static str), Miss> {
+/// Mirror of `_peel_read_flags` in src/vv_impl.py: parses `read`'s optional
+/// selector tail (`SEC`, `--section SEC`, `--hash SHA8`, and `=` forms) and
+/// emits python's exact usage refusals natively.
+fn peel_read_or_die(rest: &[String], ref_: &str) -> Result<Option<(String, bool, bool)>, Outcome> {
+    let nxt = format!("vv outline {}", crate::err::q(ref_, "NOTE"));
+    let mut sid: Option<String> = None;
+    let mut forced = false;
+    let mut flagged = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = &rest[i];
+        if tok.starts_with("--") {
+            flagged = true;
+            let (name, eq, mut val) = match tok.split_once('=') {
+                Some((n, v)) => (n, true, v.to_string()),
+                None => (tok.as_str(), false, String::new()),
+            };
+            if name != "--section" && name != "--hash" {
+                return Err(crate::err::die(
+                    "read",
+                    &format!("usage: read has no {}", name),
+                    Some(&nxt),
+                    1,
+                ));
+            }
+            let want_hash = name == "--hash";
+            let bad_value = if want_hash {
+                "usage: --hash takes an 8-hex sha8"
+            } else {
+                "usage: --section takes a value"
+            };
+            if !eq {
+                if i + 1 >= rest.len() {
+                    return Err(crate::err::die("read", bad_value, Some(&nxt), 1));
+                }
+                i += 1;
+                val = rest[i].clone();
+            }
+            if val.is_empty() {
+                return Err(crate::err::die("read", bad_value, Some(&nxt), 1));
+            }
+            if want_hash && !(val.len() == 8 && val.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return Err(crate::err::die(
+                    "read",
+                    "usage: --hash takes an 8-hex sha8",
+                    Some(&nxt),
+                    1,
+                ));
+            }
+            if sid.is_some() {
+                return Err(crate::err::die(
+                    "read",
+                    "usage: read takes one section selector",
+                    Some(&nxt),
+                    1,
+                ));
+            }
+            sid = Some(val);
+            forced = want_hash;
+        } else {
+            if sid.is_some() {
+                return Err(crate::err::die(
+                    "read",
+                    "usage: read takes one section selector",
+                    Some(&nxt),
+                    1,
+                ));
+            }
+            sid = Some(tok.clone());
+        }
+        i += 1;
+    }
+    Ok(sid.map(|s| (s, forced, flagged)))
+}
+
+fn only<'a>(
+    hits: Vec<&'a Sec>,
+    kind: &'static str,
+) -> Result<(&'a Sec, &'static str), SecMiss<'a>> {
     if hits.len() == 1 {
         Ok((hits[0], kind))
     } else {
-        Err(Miss)
+        Err(SecMiss::Ambiguous {
+            kind,
+            matches: hits,
+        })
+    }
+}
+
+/// Mirror of `read_raw` in src/vv_impl.py: strict UTF-8 read, emitting
+/// `utf8:` (exit 5) on invalid UTF-8 and `refused: cannot read ...` (exit 1)
+/// on PermissionDenied.
+pub fn read_raw(vault: &Path, fp: &Path, op: &str) -> Result<String, Outcome> {
+    let bytes = match fs::read(fp) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            let reason = match e.raw_os_error() {
+                Some(13) => "Permission denied",      // EACCES
+                Some(1) => "Operation not permitted", // EPERM
+                _ => return Err(Outcome::Fallback),
+            };
+            #[cfg(not(unix))]
+            return Err(Outcome::Fallback);
+            return Err(crate::err::die(
+                op,
+                &format!("refused: cannot read {} ({})", rel_shown(vault, fp), reason),
+                Some("vv doctor"),
+                1,
+            ));
+        }
+        Err(_) => return Err(Outcome::Fallback),
+    };
+    match String::from_utf8(bytes) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let (pos, reason) = crate::err::utf8_error_reason(e.as_bytes());
+            Err(crate::err::die(
+                op,
+                &format!(
+                    "utf8: {} is not valid UTF-8 ({} at byte {}) — vv only edits UTF-8 notes",
+                    rel_shown(vault, fp),
+                    reason,
+                    pos
+                ),
+                None,
+                5,
+            ))
+        }
     }
 }
 
@@ -631,9 +808,19 @@ pub fn realpath_of(p: &Path) -> PathBuf {
 
 /// python's `resolve`: the note a reference names, or why not. `Err` carries
 /// the outcome to return: a refusal this engine worded (`escape:`,
-/// `ambiguous:`, `refused:`, and `not-found:` when its suggestions need no
-/// similarity ranking), or `Fallback` for what python still answers.
+/// `ambiguous:`, `refused:`, and ASCII `not-found:` with `difflib`
+/// suggestions), or `Fallback` for what python still answers.
 pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
+    let fp = resolve_inner(vault, ref_, op)?;
+    if let Ok(md) = fs::metadata(&fp) {
+        if md.len() > 0 {
+            let _ = CF_BYTES.set(md.len());
+        }
+    }
+    Ok(fp)
+}
+
+fn resolve_inner(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
     use crate::err::{die, die_suggest, q};
     let escape = |shown: &str| {
         die(
@@ -862,11 +1049,12 @@ pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
 
 // ---------- metrics (mirror _log in vv_impl.py) ----------
 /// The row for a refusal the native entry worded itself (mirrors python's
-/// `die` → `_log`): the exit code, the kind, and how the note was addressed when
-/// it had been resolved by then; no `cf_bytes` or `sel`, which python records
-/// on success only. Timed from process start.
+/// `die` → `_log`): the exit code, the kind, and any note metadata (`ref`,
+/// `sel`, `cf_bytes`) already recorded before the refusal. Timed from process
+/// start.
 pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
-    if std::env::var_os("VV_JOURNAL_ROOT").is_some() || std::env::var_os("VV_NO_METRICS").is_some()
+    if std::env::var_os("VV_JOURNAL_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VV_NO_METRICS").is_some_and(|v| !v.is_empty())
     {
         return;
     }
@@ -899,9 +1087,22 @@ pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
     {
         tail.push_str(&format!(", \"kind\": \"{}\"", k));
     }
+    if let Some(s) = SEL_KIND.get() {
+        tail.push_str(&format!(", \"sel\": \"{}\"", s));
+    }
+    if let Some(cf) = CF_BYTES.get().copied().filter(|&n| n > 0) {
+        tail.push_str(&format!(", \"cf_bytes\": {}", cf));
+    }
     let rec = format!(
-        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}}}\n",
-        ts, op, ms, out_bytes, code, env!("CARGO_PKG_VERSION"), tail);
+        "{{\"ts\": \"{}\", \"op\": {}, \"ms\": {}, \"out_bytes\": {}, \"exit\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}}}\n",
+        ts,
+        crate::err::json_str(op),
+        ms,
+        out_bytes,
+        code,
+        env!("CARGO_PKG_VERSION"),
+        tail
+    );
     use std::io::Write;
     let path = PathBuf::from(home).join(".claude/metrics/vv.jsonl");
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -910,7 +1111,8 @@ pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
 }
 
 pub fn log_metrics(op: &str, t0: std::time::Instant, out_bytes: usize, cf: u64, sel: Option<&str>) {
-    if std::env::var_os("VV_JOURNAL_ROOT").is_some() || std::env::var_os("VV_NO_METRICS").is_some()
+    if std::env::var_os("VV_JOURNAL_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VV_NO_METRICS").is_some_and(|v| !v.is_empty())
     {
         return;
     }
@@ -997,6 +1199,12 @@ pub static GLOBAL_FLAG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// vault-relative path), "name" (a unique basename) or "id" (the id rule).
 pub static REF_KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
+/// Size in bytes of the resolved note, matching python's `_cf_bytes`.
+pub static CF_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Section selector tier ("id"|"preamble"|"title"|"sha8"|"prefix"), matching python's `_sel`.
+pub static SEL_KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
 /// Entry lines + count trailer for an enumerator. The K-of-M trailer appears
 /// ONLY when --limit actually truncated — `total` may exceed entries.len()
 /// even without a limit (tags --counts shows the top 40 while the trailer
@@ -1043,13 +1251,9 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
                 Err(o) => return o,
             };
             let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-            let bytes = match fs::read(&fp) {
-                Ok(b) => b,
-                Err(_) => return Outcome::Fallback,
-            };
-            let text = match String::from_utf8(bytes) {
+            let text = match read_raw(vault, &fp, cmd) {
                 Ok(t) => t,
-                Err(_) => return Outcome::Fallback,
+                Err(o) => return o,
             };
             // split_fm: ^---\r?\n(.*?)\r?\n---(\r?\n)? after optional BOM
             let t = text.strip_prefix(BOM).unwrap_or(&text);
@@ -1067,13 +1271,9 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
                 Err(o) => return o,
             };
             let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-            let bytes = match fs::read(&fp) {
-                Ok(b) => b,
-                Err(_) => return Outcome::Fallback,
-            };
-            let text = match String::from_utf8(bytes) {
+            let text = match read_raw(vault, &fp, cmd) {
                 Ok(t) => t,
-                Err(_) => return Outcome::Fallback,
+                Err(o) => return o,
             };
             let (lines, secs) = parse(&text);
             let mut buf = String::new();
@@ -1107,31 +1307,24 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
         // continuation token are output this delegation keeps under a single
         // author, instead of two engines each wording it.
         "read" if args.len() == 2 || args.len() == 3 => {
-            let (sid, hash_only, flagged) = if args.len() == 2 && !args[1].starts_with("--") {
-                (args[1].clone(), false, false)
-            } else {
-                match peel_read(args) {
-                    Some((v, h)) => (v, h, true),
-                    None => return Outcome::Fallback, // python words the refusal
-                }
+            let (sid, hash_only, flagged) = match peel_read_or_die(&args[1..], &args[0]) {
+                Ok(Some(v)) => v,
+                Ok(None) => return Outcome::Fallback,
+                Err(o) => return o,
             };
             let fp = match resolve(vault, &args[0], cmd) {
                 Ok(f) => f,
                 Err(o) => return o,
             };
             let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-            let bytes = match fs::read(&fp) {
-                Ok(b) => b,
-                Err(_) => return Outcome::Fallback,
-            };
-            let text = match String::from_utf8(bytes) {
+            let text = match read_raw(vault, &fp, cmd) {
                 Ok(t) => t,
-                Err(_) => return Outcome::Fallback,
+                Err(o) => return o,
             };
             let (lines, secs) = parse(&text);
-            let (s, tier) = match find_sec_opts(&lines, &secs, &sid, hash_only) {
+            let (s, tier) = match find_sec_or_die(&lines, &secs, &sid, &args[0], cmd, hash_only) {
                 Ok(v) => v,
-                Err(_) => return Outcome::Fallback,
+                Err(o) => return o,
             };
             // A flag-spelled selector is its own kind in the sink (mirroring
             // _sel = "flag"): the question it answers is which SPELLING
