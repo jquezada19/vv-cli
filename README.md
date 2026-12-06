@@ -103,8 +103,8 @@ macOS, or GNU/Linux on x86_64 or arm64. Keep the unpacked directory together;
 the `vv` binary finds its Python half (`src/`) and `VERSION` next to itself.
 
 ```console
-tar -xzf vv-3.3.0-aarch64-apple-darwin.tar.gz
-cd vv-3.3.0-aarch64-apple-darwin
+tar -xzf vv-3.4.0-aarch64-apple-darwin.tar.gz
+cd vv-3.4.0-aarch64-apple-darwin
 ./vv --version
 mkdir -p ~/.local/bin && ln -s "$PWD/vv" ~/.local/bin/vv    # symlink it; do not copy it out
 ```
@@ -236,7 +236,7 @@ syntax, `[x](<file.md>)`) are left as they are, without a warning.
 | command | what it does |
 |---|---|
 | `backlinks NOTE` · `links NOTE` | notes that link here · wikilink targets in this note |
-| `orphans [FOLDER]` · `deadends` · `unresolved` | nothing links in · nothing links out · wikilinks whose target name matches no note |
+| `orphans [FOLDER]` · `deadends` · `unresolved` | nothing links in · nothing links out · wikilinks whose target matches no note |
 | `board FOLDER [KEY=VALUE ...]` | frontmatter table with filters |
 | `tags [--counts]` · `props KEY [FOLDER]` | frontmatter tags · notes counted by a field's value |
 | `templates` · `changed --since <epoch\|ISO>` | template names · paths changed since a time |
@@ -245,7 +245,7 @@ syntax, `[x](<file.md>)`) are left as they are, without a warning.
 
 | command | what it does |
 |---|---|
-| `lint --quick [--check]` | wikilinks whose target name matches no note, and links whose `\|` breaks a table row; `--check` exits 1 on findings |
+| `lint --quick [--check]` | wikilinks whose target matches no note, and links whose `\|` breaks a table row; `--check` exits 1 on findings |
 | `index [--rebuild]` | sync and report on the SQLite index some commands use · rebuild it |
 | `doctor` | vault, journal, metrics and git status |
 | `doctor --rollback` · `--discard` | resolve a pending refactor journal |
