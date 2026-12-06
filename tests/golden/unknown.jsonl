@@ -1,0 +1,6 @@
+{"argv": ["outlne"], "exit": 1, "files": {}, "id": "unknown/typo-difflib", "served": "native", "stderr": "usage: unknown command outlne (did you mean: outline) — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}
+{"argv": ["outlin"], "exit": 1, "files": {}, "id": "unknown/substring", "served": "native", "stderr": "usage: unknown command outlin (did you mean: outline) — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}
+{"argv": ["journal"], "exit": 1, "files": {}, "id": "unknown/alias-journal", "served": "native", "stderr": "usage: unknown command journal (did you mean: doctor) — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}
+{"argv": ["OUTLINE"], "exit": 1, "files": {}, "id": "unknown/uppercase-no-hint", "served": "native", "stderr": "usage: unknown command OUTLINE — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}
+{"argv": ["zzzzzz"], "exit": 1, "files": {}, "id": "unknown/no-match", "served": "native", "stderr": "usage: unknown command zzzzzz — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}
+{"argv": ["foo/outlne"], "exit": 1, "files": {}, "id": "unknown/slash-typo", "served": "native", "stderr": "usage: unknown command foo/outlne (did you mean: outline) — next: run vv --help for the command list\n", "stdin": null, "stdout": ""}

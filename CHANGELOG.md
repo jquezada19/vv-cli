@@ -12,6 +12,20 @@ a different non-zero exit, or a success that becomes a refusal, is MAJOR.
 
 ## [Unreleased]
 
+### Changed
+
+- **Stage 1d + 1e native refusals and unknown-command suggestions.** The native
+  entry now words section refusals (`not-found: no section`, `ambiguous:` by
+  title/prefix/content sha8), `dirty:` pending-journal refusals (exit 4,
+  ignoring dotfiles and honouring empty `VV_JOURNAL_ROOT`), `utf8:` (exit 5)
+  and `refused: cannot read` note-read refusals, `read` selector/flag usage
+  refusals, `show --from` missing-section refusals, `patch` H0-frontmatter and
+  stale-hash (exit 3) refusals, `set`/`unset` refusals (bad key, block scalar
+  including trailing U+001C, no frontmatter, no key) plus non-ASCII `set` keys,
+  and `usage: unknown command` with alias (`journal` → `doctor`) and `difflib`
+  suggestions. Golden vector split moves from `159 native / 55 hand-off / 0
+  divergent` to `190 native / 30 hand-off / 0 divergent`.
+
 ## [3.4.0] — 2026-12-06
 
 MINOR. No documented exit code moves. `lint --quick --check` can now exit 1 on

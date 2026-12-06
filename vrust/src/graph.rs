@@ -688,11 +688,9 @@ fn cmd_links(ref_: &str, vault: &Path, t0: Instant) -> Outcome {
         Err(o) => return o,
     };
     let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-    // cmd_links calls read_raw(fp) directly (no try/except) — non-UTF-8
-    // there is a real python error (exit 5), so Fallback rather than skip.
-    let text = match fs::read_to_string(&fp) {
+    let text = match readpath::read_raw(vault, &fp, "links") {
         Ok(t) => t,
-        Err(_) => return Outcome::Fallback,
+        Err(o) => return o,
     };
     let mut seen: Vec<String> = Vec::new();
     for (kind, target) in active_links(&text) {

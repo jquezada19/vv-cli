@@ -207,8 +207,9 @@ for eng in engines:
     section_n(eng, tag + "N")
 
 if os.path.exists(VRUST):
-    # Native-only: with the fallback impossible, a malformed KEY must reach the
-    # sentinel (the binary declined) and never be written by the native path.
+    # Native-only: with the fallback impossible, a malformed KEY must be
+    # refused natively (never written, never reaching the sentinel) and a valid
+    # non-ASCII KEY is written natively too (stage 1d).
     print("== engine: native-only (python fallback is a sentinel)")
     sdir = mkdtemp("vv-keyshape-sentinel-")
     sentinel = os.path.join(sdir, "fallback_sentinel.py")
@@ -218,12 +219,20 @@ if os.path.exists(VRUST):
     for name, args in [("1 k=v KEY", ["set", "T", "description=a b", "updated=x"]),
                        ("2 --KEY", ["set", "T", "--status", "done"]),
                        ("3 whitespace KEY", ["set", "T", "my key", "v"]),
-                       ("4 leading #", ["set", "T", "#tag", "v"]),
-                       ("6 non-ASCII key (valid; python writes it)", ["set", "T", "clé", "v"])]:
+                       ("4 leading #", ["set", "T", "#tag", "v"])]:
         before = nat.snapshot()
         r = nat.run(*args)
-        check(f"NO{name}: native declines (sentinel reached)", r.returncode == 42 and "FALLBACK_SENTINEL" in r.stdout, f"rc={r.returncode} {r.stdout[:80]} {r.stderr[:80]}")
+        check(f"NO{name}: native refuses directly without sentinel",
+              r.returncode == 1 and "FALLBACK_SENTINEL" not in r.stdout
+              and r.stderr.startswith(SET_BAD) and next_of(r.stderr) == "vv set --help",
+              f"rc={r.returncode} {r.stdout[:80]} {r.stderr[:120]}")
         check(f"NO{name}: nothing written", nat.snapshot() == before)
+    nat.reset_t()
+    r = nat.run("set", "T", "clé", "v")
+    check("NO6 non-ASCII key is served natively without sentinel",
+          r.returncode == 0 and "FALLBACK_SENTINEL" not in r.stdout and "clé: v" in nat.read("T.md").split("\n"),
+          f"rc={r.returncode} {r.stdout[:80]} {r.stderr[:80]}")
+    nat.reset_t()
     r = nat.run("set", "T", "status", "done")
     check("NO5 plain key is still served natively (control)", r.returncode == 0 and "status: done" in nat.read("T.md"), f"rc={r.returncode} {r.stdout[:80]}")
 

@@ -486,13 +486,9 @@ fn cmd_show(args: &[String], vault: &Path, t0: Instant) -> Outcome {
         Err(o) => return o,
     };
     let cf = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
-    let bytes = match fs::read(&fp) {
-        Ok(b) => b,
-        Err(_) => return Outcome::Fallback,
-    };
-    let text = match String::from_utf8(bytes) {
+    let text = match readpath::read_raw(vault, &fp, "show") {
         Ok(t) => t,
-        Err(_) => return Outcome::Fallback,
+        Err(o) => return o,
     };
     let (lines, secs) = readpath::parse(&text);
 
@@ -552,7 +548,13 @@ fn cmd_show(args: &[String], vault: &Path, t0: Instant) -> Outcome {
         used += tb + 1;
     }
     if !started {
-        return Outcome::Fallback; // python: die not-found
+        let nxt = format!("vv outline {}", crate::err::q(ref_, "NOTE"));
+        return crate::err::die(
+            "show",
+            &format!("not-found: no section {}", start),
+            Some(&nxt),
+            1,
+        );
     }
     let n = readpath::emit(&out_buf);
     readpath::log_metrics("show", t0, n, cf, None);

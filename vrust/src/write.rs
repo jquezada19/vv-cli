@@ -1,14 +1,12 @@
-// write.rs — full-rewrite module (agent B; see docs/rust-rewrite-plan.md).
-// Contract: happy path only; ANY doubt returns Outcome::Fallback and main()
-// execs the Python implementation. Byte parity is pinned by differential
-// tests. Ported line-for-line from src/vv_impl.py: cmd_set, cmd_unset,
-// cmd_append, cmd_appendsec, yaml_scalar (+ _YAML_LEAD, _is_wellformed_quoted,
+// write.rs — native write commands (set, unset, append, appendsec, patch).
+// Ported from src/vv_impl.py: yaml_scalar (+ _YAML_LEAD, _is_wellformed_quoted,
 // _is_balanced_flow), split_fm_full, block_scalar_key, file_sig, atomic_write,
-// read_raw, splice, and the _dirty_gate journal check.
+// splice, and the _dirty_gate journal check. Refusals for these commands
+// (dirty:, utf8:, bad set key, block scalar, no frontmatter/key, section
+// misses, patch H0 frontmatter and stale hash) are worded natively via err.rs.
 //
-// new / daily-append / patch are NOT implemented here (left as Fallback) —
-// per the task brief they are optional and only worth doing once set/unset/
-// append/appendsec are solid; they are not.
+// Stage 1f (3-arg append, prepend, daily-append, new) and D9 (CAS conflict
+// stale refusal) still hand off to python.
 #![allow(dead_code)]
 use crate::readpath::{self, Outcome};
 use std::fs;
@@ -22,7 +20,9 @@ const BOM: char = '\u{feff}';
 
 fn journal_root() -> PathBuf {
     if let Some(v) = std::env::var_os("VV_JOURNAL_ROOT") {
-        return PathBuf::from(v);
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
     }
     let home = std::env::var("HOME").unwrap_or_default();
     Path::new(&home).join(".cache/vv/journals")
@@ -36,15 +36,38 @@ fn vault_journal_root(vault: &Path) -> PathBuf {
     journal_root().join(vid)
 }
 
-/// True if a pending journal exists for this vault — no write command may run
-/// (sqlx's Dirty-version gate, adapted). We never emit the exit-4 message
-/// ourselves; Fallback lets Python re-check and print its canonical text.
-fn has_pending_journal(vault: &Path) -> bool {
+/// Mirror of `_dirty_gate` / `_pending_journals` in src/vv_impl.py: ignore
+/// dotfiles (like `glob.glob("*")`), sort lexicographically, and emit the
+/// canonical exit-4 refusal natively when a pending journal exists.
+fn check_dirty_gate(vault: &Path, op: &str) -> Result<(), Outcome> {
     let root = vault_journal_root(vault);
-    match fs::read_dir(&root) {
-        Ok(mut it) => it.next().is_some(),
-        Err(_) => false,
+    let rd = match fs::read_dir(&root) {
+        Ok(it) => it,
+        Err(_) => return Ok(()),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
+        let os = entry.file_name();
+        let Some(s) = os.to_str() else {
+            return Err(Outcome::Fallback);
+        };
+        if !s.starts_with('.') {
+            names.push(s.to_string());
+        }
     }
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    Err(crate::err::die(
+        op,
+        &format!(
+            "dirty: pending journal {} — resolve with vv doctor (rollback or discard) before writing",
+            names[0]
+        ),
+        None,
+        4,
+    ))
 }
 
 // ---------- file_sig / atomic_write / read_raw ----------
@@ -282,7 +305,7 @@ fn block_scalar_key(fm_lines: &[String], key: &str) -> bool {
     for (i, l) in fm_lines.iter().enumerate() {
         if let Some(rest) = l.strip_prefix(key) {
             if let Some(rest2) = rest.strip_prefix(':') {
-                let val = rest2.trim();
+                let val = rest2.trim_matches(crate::err::py_space);
                 let is_block_form = matches!(val, ">" | "|" | ">-" | "|-" | ">+" | "|+" | "");
                 if is_block_form {
                     let nxt = fm_lines.get(i + 1).map(|s| s.as_str()).unwrap_or("");
@@ -499,14 +522,27 @@ fn native_key(k: &str) -> bool {
 }
 
 fn cmd_set(vault: &Path, args: &[String]) -> Outcome {
-    if args.len() != 3 || !native_key(&args[1]) {
+    if args.len() != 3 {
         return Outcome::Fallback;
     }
-    if has_pending_journal(vault) {
-        return Outcome::Fallback;
+    let (ref_, key, raw_value) = (&args[0], &args[1], &args[2]);
+    if !crate::err::fm_key_ok(key) {
+        // Before resolve or the journal gate: a usage error is about the
+        // command line, not the vault (mirrors cmd_set in src/vv_impl.py).
+        return crate::err::die(
+            "set",
+            &format!(
+                "usage: set KEY must be a bare frontmatter key, got {} (KEY and VALUE are separate arguments; one key per call)",
+                crate::err::q(key, "KEY")
+            ),
+            Some("vv set --help"),
+            1,
+        );
+    }
+    if let Err(o) = check_dirty_gate(vault, "set") {
+        return o;
     }
     let t0 = std::time::Instant::now();
-    let (ref_, key, raw_value) = (&args[0], &args[1], &args[2]);
     let value = yaml_scalar(raw_value);
     let fp = match readpath::resolve(vault, ref_, "set") {
         Ok(f) => f,
@@ -517,9 +553,9 @@ fn cmd_set(vault: &Path, args: &[String]) -> Outcome {
         Some(s) => s,
         None => return Outcome::Fallback,
     };
-    let text = match read_raw(&fp) {
-        Some(t) => t,
-        None => return Outcome::Fallback,
+    let text = match readpath::read_raw(vault, &fp, "set") {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let new_content = match fm_parts(&text) {
         None => {
@@ -543,7 +579,12 @@ fn cmd_set(vault: &Path, args: &[String]) -> Outcome {
                 .map(|l| l.trim_end_matches('\r').to_string())
                 .collect();
             if block_scalar_key(&stripped, key) {
-                return Outcome::Fallback; // python emits the canonical "refused" text
+                return crate::err::die(
+                    "set",
+                    &format!("refused: '{}' has a multi-line/block value", key),
+                    Some("edit the note directly (set would orphan continuation lines)"),
+                    1,
+                );
             }
             let prefix = format!("{}:", key);
             match p.fm_lines.iter().position(|l| l.starts_with(&prefix)) {
@@ -584,8 +625,8 @@ fn cmd_unset(vault: &Path, args: &[String]) -> Outcome {
     if args.len() != 2 {
         return Outcome::Fallback;
     }
-    if has_pending_journal(vault) {
-        return Outcome::Fallback;
+    if let Err(o) = check_dirty_gate(vault, "unset") {
+        return o;
     }
     let t0 = std::time::Instant::now();
     let (ref_, key) = (&args[0], &args[1]);
@@ -598,13 +639,20 @@ fn cmd_unset(vault: &Path, args: &[String]) -> Outcome {
         Some(s) => s,
         None => return Outcome::Fallback,
     };
-    let text = match read_raw(&fp) {
-        Some(t) => t,
-        None => return Outcome::Fallback,
+    let text = match readpath::read_raw(vault, &fp, "unset") {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let mut p = match fm_parts(&text) {
         Some(p) => p,
-        None => return Outcome::Fallback, // python: die "no frontmatter"
+        None => {
+            return crate::err::die(
+                "unset",
+                &format!("not-found: no frontmatter in {}", rel_of(vault, &fp)),
+                None,
+                1,
+            );
+        }
     };
     let stripped: Vec<String> = p
         .fm_lines
@@ -612,7 +660,12 @@ fn cmd_unset(vault: &Path, args: &[String]) -> Outcome {
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
     if block_scalar_key(&stripped, key) {
-        return Outcome::Fallback;
+        return crate::err::die(
+            "unset",
+            &format!("refused: '{}' has a multi-line/block value", key),
+            Some("edit the note directly (unset would orphan continuation lines)"),
+            1,
+        );
     }
     let prefix = format!("{}:", key);
     let kept: Vec<String> = p
@@ -622,7 +675,12 @@ fn cmd_unset(vault: &Path, args: &[String]) -> Outcome {
         .cloned()
         .collect();
     if kept.len() == p.fm_lines.len() {
-        return Outcome::Fallback; // python: die "no key"
+        return crate::err::die(
+            "unset",
+            &format!("not-found: no key {} in {}", key, rel_of(vault, &fp)),
+            None,
+            1,
+        );
     }
     let removed_last = p.fm_lines.last().is_some_and(|l| l.starts_with(&prefix));
     p.fm_lines = kept;
@@ -651,8 +709,8 @@ fn cmd_append(vault: &Path, args: &[String]) -> Outcome {
     if args.len() != 2 {
         return Outcome::Fallback;
     }
-    if has_pending_journal(vault) {
-        return Outcome::Fallback;
+    if let Err(o) = check_dirty_gate(vault, "append") {
+        return o;
     }
     let t0 = std::time::Instant::now();
     let (ref_, text_arg) = (&args[0], &args[1]);
@@ -665,9 +723,9 @@ fn cmd_append(vault: &Path, args: &[String]) -> Outcome {
         Some(s) => s,
         None => return Outcome::Fallback,
     };
-    let cur = match read_raw(&fp) {
-        Some(t) => t,
-        None => return Outcome::Fallback,
+    let cur = match readpath::read_raw(vault, &fp, "append") {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let eol = last_eol(&cur);
     let sep = if cur.ends_with('\n') || cur.is_empty() {
@@ -691,8 +749,8 @@ fn cmd_appendsec(vault: &Path, args: &[String]) -> Outcome {
     if args.len() != 3 {
         return Outcome::Fallback;
     }
-    if has_pending_journal(vault) {
-        return Outcome::Fallback;
+    if let Err(o) = check_dirty_gate(vault, "appendsec") {
+        return o;
     }
     let t0 = std::time::Instant::now();
     let (ref_, sid, text_arg) = (&args[0], &args[1], &args[2]);
@@ -705,14 +763,14 @@ fn cmd_appendsec(vault: &Path, args: &[String]) -> Outcome {
         Some(s) => s,
         None => return Outcome::Fallback,
     };
-    let text = match read_raw(&fp) {
-        Some(t) => t,
-        None => return Outcome::Fallback,
+    let text = match readpath::read_raw(vault, &fp, "appendsec") {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let (lines, secs) = readpath::parse(&text);
-    let (s, kind) = match readpath::find_sec(&lines, &secs, sid) {
+    let (s, kind) = match readpath::find_sec_or_die(&lines, &secs, sid, ref_, "appendsec", false) {
         Ok(v) => v,
-        Err(_) => return Outcome::Fallback,
+        Err(o) => return o,
     };
     let mut ins = s.end;
     while ins > s.start && lines[ins - 1].trim().is_empty() {
@@ -782,8 +840,8 @@ fn cmd_patch(vault: &Path, args: &[String]) -> Outcome {
     if args.len() != 3 {
         return Outcome::Fallback;
     }
-    if has_pending_journal(vault) {
-        return Outcome::Fallback; // python emits the canonical exit-4 text
+    if let Err(o) = check_dirty_gate(vault, "patch") {
+        return o;
     }
     let (ref_, sid, expect) = (&args[0], &args[1], &args[2]);
     let fp = match crate::readpath::resolve(vault, ref_, "patch") {
@@ -795,25 +853,34 @@ fn cmd_patch(vault: &Path, args: &[String]) -> Outcome {
         Some(s) => s,
         None => return Outcome::Fallback,
     };
-    let bytes = match fs::read(&fp) {
-        Ok(b) => b,
-        Err(_) => return Outcome::Fallback,
-    };
-    let text = match String::from_utf8(bytes) {
+    let text = match crate::readpath::read_raw(vault, &fp, "patch") {
         Ok(t) => t,
-        Err(_) => return Outcome::Fallback,
+        Err(o) => return o,
     };
     let (lines, secs) = crate::readpath::parse(&text);
-    let (s, kind) = match crate::readpath::find_sec(&lines, &secs, sid) {
+    let (s, kind) = match crate::readpath::find_sec_or_die(&lines, &secs, sid, ref_, "patch", false)
+    {
         Ok(v) => v,
-        Err(_) => return Outcome::Fallback,
+        Err(o) => return o,
     };
     if s.id == "H0" && s.end > 0 && crate::readpath::fm_bounds(&lines) > 0 {
-        return Outcome::Fallback; // python's "refused: H0 contains frontmatter" text
+        return crate::err::die(
+            "patch",
+            "refused: H0 contains frontmatter",
+            Some("vv set/unset (patch would rewrite YAML as body)"),
+            1,
+        );
     }
     let cur = crate::readpath::sec_text(&lines, s);
-    if crate::readpath::sha8(&cur) != *expect {
-        return Outcome::Fallback; // stale: python re-checks and emits exit 3 — stdin UNTOUCHED so far
+    let got_sha = crate::readpath::sha8(&cur);
+    if got_sha != *expect {
+        // Mirrors src/vv_impl.py:956-957 verbatim (raw stderr write, out_bytes=0, exit 3).
+        eprintln!(
+            "stale: {} is {}, expected {} — re-outline",
+            sid, got_sha, expect
+        );
+        crate::readpath::log_error("patch", Some("stale"), 3, 0);
+        return Outcome::Done(3);
     }
     // ---- point of no return: consume stdin ----
     let mut raw = Vec::new();

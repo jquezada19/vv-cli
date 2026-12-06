@@ -103,7 +103,7 @@ fn is_flag(tok: &str) -> bool {
 }
 
 /// python's `_fm_key_ok`: a bare frontmatter key.
-fn fm_key_ok(k: &str) -> bool {
+pub fn fm_key_ok(k: &str) -> bool {
     let bad_anywhere = |c: char| c == '=' || c == ':' || py_space(c) || is_ctl(c);
     !k.is_empty()
         && !k.chars().any(bad_anywhere)
@@ -218,6 +218,171 @@ pub fn arity(cmd: &str, args: &[String]) -> Option<Outcome> {
             cmd, want, n, hint
         ),
         Some(&next),
+        1,
+    ))
+}
+
+/// python's `repr(str)` for ASCII + C0/C1 strings. Returns `None` when `s`
+/// contains non-ASCII characters above U+009F so Unicode printability stays
+/// under CPython's single authority.
+pub fn py_repr(s: &str) -> Option<String> {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        let cp = c as u32;
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == quote {
+            out.push('\\');
+            out.push(quote);
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if (0x20..=0x7e).contains(&cp) {
+            out.push(c);
+        } else if cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+            out.push_str(&format!("\\x{:02x}", cp));
+        } else {
+            return None;
+        }
+    }
+    out.push(quote);
+    Some(out)
+}
+
+/// Byte offset and reason string matching CPython's `UnicodeDecodeError` for
+/// UTF-8 (`Objects/unicodeobject.c`), given a slice that failed `from_utf8`.
+pub fn utf8_error_reason(bytes: &[u8]) -> (usize, &'static str) {
+    let start = match std::str::from_utf8(bytes) {
+        Ok(_) => return (bytes.len(), "unexpected end of data"),
+        Err(e) => e.valid_up_to(),
+    };
+    let rem = &bytes[start..];
+    let b0 = rem[0];
+    let reason = if !(0xC2..=0xF4).contains(&b0) {
+        "invalid start byte"
+    } else if b0 <= 0xDF {
+        if rem.len() < 2 {
+            "unexpected end of data"
+        } else {
+            "invalid continuation byte"
+        }
+    } else if b0 <= 0xEF {
+        let min2 = if b0 == 0xE0 { 0xA0 } else { 0x80 };
+        let max2 = if b0 == 0xED { 0x9F } else { 0xBF };
+        if rem.len() < 2 {
+            "unexpected end of data"
+        } else if !(min2..=max2).contains(&rem[1]) {
+            "invalid continuation byte"
+        } else if rem.len() < 3 {
+            "unexpected end of data"
+        } else {
+            "invalid continuation byte"
+        }
+    } else {
+        let min2 = if b0 == 0xF0 { 0x90 } else { 0x80 };
+        let max2 = if b0 == 0xF4 { 0x8F } else { 0xBF };
+        if rem.len() < 2 {
+            "unexpected end of data"
+        } else if !(min2..=max2).contains(&rem[1]) {
+            "invalid continuation byte"
+        } else if rem.len() < 3 {
+            "unexpected end of data"
+        } else if !(0x80..=0xBF).contains(&rem[2]) {
+            "invalid continuation byte"
+        } else if rem.len() < 4 {
+            "unexpected end of data"
+        } else {
+            "invalid continuation byte"
+        }
+    };
+    (start, reason)
+}
+
+// Sorted verbatim mirror of `CMDS` in src/vv_impl.py.
+const ALL_CMDS: &[&str] = &[
+    "append",
+    "appendsec",
+    "backlinks",
+    "batch",
+    "board",
+    "changed",
+    "daily-append",
+    "deadends",
+    "doctor",
+    "head",
+    "impact",
+    "index",
+    "links",
+    "lint",
+    "move",
+    "new",
+    "orphans",
+    "outline",
+    "patch",
+    "prepend",
+    "props",
+    "read",
+    "rename",
+    "resolve",
+    "search",
+    "set",
+    "show",
+    "tags",
+    "templates",
+    "trash",
+    "unresolved",
+    "unset",
+];
+
+/// Stage 1e: `usage: unknown command ...` with python's alias + `suggest_names`
+/// suggestion (`CMD_ALIASES` -> substring -> `difflib.get_close_matches`).
+/// Returns `None` for real commands and top-level flags (`--help`,
+/// `--generate`, etc.).
+pub fn unknown_cmd(cmd: &str) -> Option<Outcome> {
+    if matches!(
+        cmd,
+        "--help" | "-h" | "help" | "--generate" | "--version" | "version" | "linkscan"
+    ) || ALL_CMDS.binary_search(&cmd).is_ok()
+    {
+        return None;
+    }
+    let sugg: Option<&str> = if cmd == "journal" {
+        Some("doctor")
+    } else {
+        // Mirrors `suggest_names(a[0], [c + ".md" for c in CMDS], n=1)`:
+        // `want` is NOT lowercased before substring or difflib matching.
+        let want = cmd.rsplit('/').next().unwrap_or(cmd);
+        let mut subs: Vec<&str> = ALL_CMDS
+            .iter()
+            .copied()
+            .filter(|c| c.contains(want))
+            .collect();
+        subs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        if let Some(first) = subs.first() {
+            Some(*first)
+        } else {
+            crate::difflib::get_close_matches(want, ALL_CMDS.iter().copied(), 1, 0.6)
+                .into_iter()
+                .next()
+        }
+    };
+    let hint = match sugg {
+        Some(s) => format!(" (did you mean: {})", s),
+        None => String::new(),
+    };
+    Some(die(
+        cmd,
+        &format!("usage: unknown command {}{}", cmd, hint),
+        Some("run vv --help for the command list"),
         1,
     ))
 }
