@@ -847,7 +847,7 @@ fn cmd_patch(vault: &Path, args: &[String]) -> Outcome {
     let rel = rel_of(vault, &fp);
     let n = crate::readpath::emit(&format!(
         "patched {} in {} ({}B -> {}B)\n",
-        s.id,
+        sid,
         rel,
         cur.len(), // UTF-8 bytes, matching python's encode() count
         body.len()

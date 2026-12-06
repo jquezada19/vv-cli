@@ -629,9 +629,34 @@ def split_fm_full(text):
 def fm_props(fm):
     props = {}
     if fm:
+        list_key = None
+        list_items = []
         for line in fm.splitlines():
             if (m := re.match(r"^(\w[\w-]*):\s*(.*)$", line)):
-                props[m.group(1)] = m.group(2).strip('"')
+                if list_key is not None and list_items:
+                    props[list_key] = ", ".join(list_items)
+                key, raw_val = m.group(1), m.group(2)
+                props[key] = raw_val.strip('"')
+                if raw_val.strip() == "":
+                    list_key = key
+                    list_items = []
+                else:
+                    list_key = None
+                    list_items = []
+            elif list_key is not None:
+                if (lm := re.match(r"^[ \t]+-[ \t]+(.*)$", line)):
+                    item = lm.group(1).strip().strip('"')
+                    if item:
+                        list_items.append(item)
+                elif line.strip() == "" or line.lstrip().startswith("#"):
+                    continue
+                else:
+                    if list_items:
+                        props[list_key] = ", ".join(list_items)
+                    list_key = None
+                    list_items = []
+        if list_key is not None and list_items:
+            props[list_key] = ", ".join(list_items)
     return props
 
 def file_sig(fp):
@@ -2028,7 +2053,7 @@ def link_targets_in(text):
 #     changes and every existing DB self-invalidates.
 # Kill switch: VV_NO_INDEX=1 (also how the bench measures before/after).
 
-PARSER_VERSION = 2   # v2: pipes table (parse-time table-pipe lint findings)
+PARSER_VERSION = 3   # v3: multi-line YAML block lists in fm_props
 INDEX_ROOT = os.environ.get("VV_INDEX_ROOT") or os.path.expanduser("~/.cache/vv/index")
 
 
@@ -2460,23 +2485,25 @@ def cmd_trash(ref, *args):
 
 def cmd_unresolved():
     """Wiki links whose target resolves to no note. Resolution mirrors what the
-    graph commands actually do — last-segment stem in the basename index, or an
-    exact vault-relative path — plus Templates/ stems (lint's rule: a link to a
-    template is a real target). Markdown links are out of scope (rename doesn't
-    rewrite them either; documented limit)."""
+    graph commands actually do (link_matches): bare targets check the basename
+    index and path-qualified targets (containing '/') check exact vault-relative
+    paths — plus Templates/ (lint's rule: a link to a template is a real target).
+    Markdown links are out of scope (rename doesn't rewrite them either;
+    documented limit)."""
     idx = basename_index()
     stems = set(idx.keys())
+    relset = {rel(p_).lower()[:-3] for ps in idx.values() for p_ in ps}
     import glob
     for p_ in glob.glob(os.path.join(VAULT, "Templates/**/*.md"), recursive=True):
         stems.add(os.path.basename(p_)[:-3].lower())
-    relset = {rel(p_).lower()[:-3] for p_ in md_files()}
+        relset.add(rel(p_).lower()[:-3])
     rows = []
     for p_, i, kind, tgt in scan_links():
         if kind != "wiki":
             continue
         tl = tgt.strip().lower()
         tl = tl[:-3] if tl.endswith(".md") else tl
-        if tl.split("/")[-1] in stems or tl in relset:
+        if (tl in relset) if "/" in tl else (tl in stems):
             continue
         rows.append({"from": rel(p_), "line": i + 1, "target": tgt})
     rows.sort(key=lambda r: (r["from"], r["line"]))
@@ -3058,7 +3085,7 @@ def cmd_lint(*args):
         import subprocess
         r = subprocess.run([sys.executable, canonical] + [a for a in args], cwd=VAULT)
         _log(_out_total, r.returncode); sys.exit(r.returncode)
-    # --quick: native broken-wikilink scan (fence/inline-code aware, path-style by last segment)
+    # --quick: native broken-wikilink scan (fence/inline-code aware, matching link_matches)
     # --limit is stripped globally in main() into _LIMIT (it collided with
     # this command's own flag parsing when the global strip landed — the flag
     # never reached us and the default silently reasserted itself; caught by
@@ -3067,19 +3094,23 @@ def cmd_lint(*args):
     limit = _LIMIT if _LIMIT is not None else 50
     idx = basename_index()
     stems = set(idx.keys())
+    relset = {rel(p).lower()[:-3] for ps in idx.values() for p in ps}
     import glob
     for p in sorted(glob.glob(os.path.join(VAULT, "Templates/**/*.md"), recursive=True)):
         stems.add(os.path.basename(p)[:-3].lower())
+        relset.add(rel(p).lower()[:-3])
     findings = []
     h = index_handle()
     if h is not None:
-        stems2 = {os.path.basename(r)[:-3].lower() for r in h.rel_paths()} | stems
+        h_rels = h.rel_paths()
+        stems2 = {os.path.basename(r)[:-3].lower() for r in h_rels} | stems
+        relset2 = {r.lower()[:-3] for r in h_rels} | relset
         pipes = {}
         for path, line, tgt in h.con.execute(
                 "SELECT f.path, p.line, p.target FROM pipes p JOIN files f ON f.id = p.file_id "
                 "ORDER BY f.path, p.line"):
             pipes.setdefault(path, []).append((line, tgt))
-        for rp in h.rel_paths():
+        for rp in h_rels:
             for _fp, i, kind, tgt in h.links_for(rp):
                 if kind != "wiki":
                     continue
@@ -3087,9 +3118,9 @@ def cmd_lint(*args):
                 if tl.startswith(("reference-", "feedback-", "project-", "user-")):
                     findings.append(("memory-slug", f"{rp}:{i+1}", tgt))
                     continue
-                last = tl.split("/")[-1]
-                last = last[:-3] if last.endswith(".md") else last
-                if last not in stems2:
+                tl_noext = tl[:-3] if tl.endswith(".md") else tl
+                resolved = (tl_noext in relset2) if "/" in tl_noext else (tl_noext in stems2)
+                if not resolved:
                     findings.append(("broken-link", f"{rp}:{i+1}", tgt))
             for i, tgt in pipes.get(rp, []):
                 findings.append(("table-pipe", f"{rp}:{i+1}", tgt))
@@ -3114,9 +3145,9 @@ def cmd_lint(*args):
             if t.startswith(("reference-", "feedback-", "project-", "user-")):
                 findings.append(("memory-slug", f"{rel(p)}:{i+1}", tgt))
                 continue
-            last = t.split("/")[-1]
-            last = last[:-3] if last.endswith(".md") else last
-            if last not in stems:
+            t_noext = t[:-3] if t.endswith(".md") else t
+            resolved = (t_noext in relset) if "/" in t_noext else (t_noext in stems)
+            if not resolved:
                 findings.append(("broken-link", f"{rel(p)}:{i+1}", tgt))
         for i, tgt in _table_pipe_findings(text):
             findings.append(("table-pipe", f"{rel(p)}:{i+1}", tgt))

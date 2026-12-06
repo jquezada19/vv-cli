@@ -156,13 +156,135 @@ pub fn walk_checked(
     complete
 }
 
+fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// ASCII case-insensitive Boyer-Moore-Horspool matcher for non-overlapping
+/// occurrence counts on pure-ASCII files.
+struct AsciiBmh {
+    pat: Vec<u8>,
+    shift: [usize; 256],
+}
+
+impl AsciiBmh {
+    fn new(term_lower_ascii: &str) -> Self {
+        let pat: Vec<u8> = term_lower_ascii
+            .as_bytes()
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        let m = pat.len();
+        let mut shift = [m; 256];
+        if m > 1 {
+            for (i, &c) in pat[..m - 1].iter().enumerate() {
+                let d = m - 1 - i;
+                shift[c as usize] = d;
+                if c.is_ascii_lowercase() {
+                    shift[c.to_ascii_uppercase() as usize] = d;
+                }
+            }
+        }
+        Self { pat, shift }
+    }
+
+    fn count_in(&self, hay: &[u8]) -> usize {
+        let m = self.pat.len();
+        let n = hay.len();
+        if m == 0 || n < m {
+            return 0;
+        }
+        if m == 1 {
+            let lo = self.pat[0];
+            if lo.is_ascii_lowercase() {
+                let hi = lo.to_ascii_uppercase();
+                return hay.iter().filter(|&&b| b == lo || b == hi).count();
+            }
+            return hay.iter().filter(|&&b| b == lo).count();
+        }
+        let mut count = 0usize;
+        let mut i = 0usize;
+        let last = m - 1;
+        let last_lo = self.pat[last];
+        while i + m <= n {
+            let b = hay[i + last];
+            if b.to_ascii_lowercase() == last_lo {
+                let mut j = last;
+                while j > 0 && hay[i + j - 1].to_ascii_lowercase() == self.pat[j - 1] {
+                    j -= 1;
+                }
+                if j == 0 {
+                    count += 1;
+                    i += m; // non-overlapping, matching Python str.count()
+                    continue;
+                }
+            }
+            i += self.shift[b as usize];
+        }
+        count
+    }
+}
+
+fn cmp_best_first(a_score: usize, a_rel: &str, b_score: usize, b_rel: &str) -> std::cmp::Ordering {
+    b_score
+        .cmp(&a_score)
+        .then_with(|| a_rel.len().cmp(&b_rel.len()))
+        .then_with(|| a_rel.cmp(b_rel))
+}
+
+#[derive(Eq, PartialEq)]
+struct SearchHit {
+    score: usize,
+    rel: String,
+    raw: Vec<u8>,
+}
+
+impl Ord for SearchHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Ascending order is best-first, so BinaryHeap (a max-heap) keeps the
+        // WORST candidate on top for O(log k) eviction and into_sorted_vec()
+        // yields winners in best-first order.
+        cmp_best_first(self.score, &self.rel, other.score, &other.rel)
+    }
+}
+
+impl PartialOrd for SearchHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn score_one(
     fp: &Path,
-    root: &std::path::PathBuf,
+    root: &Path,
     path_terms: &[&String],
     body_terms: &[&String],
-    w: usize,
-) -> Option<(usize, String, String)> {
+    bmhs: Option<&[AsciiBmh]>,
+    read_buf: &mut Vec<u8>,
+) -> Option<(usize, String)> {
+    use std::io::Read;
     let rel = fp
         .strip_prefix(root)
         .unwrap_or(fp)
@@ -172,44 +294,157 @@ fn score_one(
     if !path_terms.iter().all(|t| rl.contains(t.as_str())) {
         return None;
     }
-    let text = read_lossy(fp)?; // python parity: search reads lossily
-    let low = text.to_lowercase();
-    let base = rl
-        .rsplit('/')
-        .next()
-        .unwrap_or(&rl)
-        .trim_end_matches(".md")
-        .to_string();
+    let mut f = fs::File::open(fp).ok()?;
+    read_buf.clear();
+    f.read_to_end(read_buf).ok()?;
+    let base = rl.rsplit('/').next().unwrap_or(&rl).trim_end_matches(".md");
     let mut score = 0usize;
+    if let (Some(bmhs), true) = (bmhs, read_buf.is_ascii()) {
+        for (t, bmh) in body_terms.iter().zip(bmhs.iter()) {
+            let in_name = base.contains(t.as_str());
+            let c = bmh.count_in(read_buf);
+            if !in_name && c == 0 {
+                return None;
+            }
+            score += if in_name { 500 } else { 0 } + c;
+        }
+    } else {
+        // Non-ASCII file or term (or empty/newline term): universal newlines +
+        // full Unicode to_lowercase() so folding like Kelvin K / Turkish İ
+        // matches Python byte-for-byte.
+        let raw = String::from_utf8_lossy(read_buf);
+        let text = normalize_newlines(&raw);
+        let low = text.to_lowercase();
+        for t in body_terms {
+            let in_name = base.contains(t.as_str());
+            let c = low.matches(t.as_str()).count();
+            if !in_name && c == 0 {
+                return None;
+            }
+            score += if in_name { 500 } else { 0 } + c;
+        }
+    }
+    Some((score, rel))
+}
+
+fn build_snippet_from_bytes(raw_bytes: &[u8], body_terms: &[&String], w: usize) -> String {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let text = normalize_newlines(&raw);
+    let low = text.to_lowercase();
     let mut first_pos: Option<usize> = None;
     for t in body_terms {
-        let in_name = base.contains(t.as_str());
-        let c = low.matches(t.as_str()).count();
-        if !in_name && c == 0 {
-            return None;
-        }
-        score += if in_name { 500 } else { 0 } + c;
-        if c > 0 {
-            if let Some(p) = low.find(t.as_str()) {
-                first_pos = Some(first_pos.map_or(p, |q: usize| q.min(p)));
-            }
+        if let Some(p) = low.find(t.as_str()) {
+            first_pos = Some(first_pos.map_or(p, |q: usize| q.min(p)));
         }
     }
     // `w` is a width in CHARACTERS, not bytes — python slices `text[start:start+w]`
-    // on a char-indexed str. Byte slicing here made every snippet containing
-    // multi-byte UTF-8 (em dashes, arrows, curly quotes — ubiquitous in the
-    // vault) short by one char per extra byte: 16 of 18 real query terms
-    // diverged from python, and the engine-parity suite never saw it because it
-    // compares only the `==` path+score headers, never the snippet body.
-    // `low.find` returns a BYTE offset, so convert it to a char index first.
+    // on a char-indexed str. `low.find` returns a BYTE offset, so convert it
+    // to a char index first.
     let start = first_pos.map_or(0, |bp| low[..bp].chars().count().saturating_sub(w / 4));
-    let snip: String = text
-        .chars()
+    text.chars()
         .skip(start)
         .take(w)
         .collect::<String>()
-        .replace('\n', " ¶ ");
-    Some((score, rel, snip))
+        .replace('\n', " ¶ ")
+}
+
+/// Parallel vault scan returning `(total_hits, top_k_hits_best_first)`.
+/// Each file is read once; when `!files_only && k > 0`, the exact scored bytes
+/// are retained for the bounded top-`k` candidates so snippets and scores can
+/// never disagree under concurrent edits (e.g. an Obsidian save).
+fn search_files(
+    root: &Path,
+    files: &[PathBuf],
+    path_terms: &[&String],
+    body_terms: &[&String],
+    k: usize,
+    files_only: bool,
+) -> (usize, Vec<SearchHit>) {
+    use std::collections::BinaryHeap;
+    let ascii_bmhs: Option<Vec<AsciiBmh>> = if body_terms
+        .iter()
+        .all(|t| !t.is_empty() && t.is_ascii() && !t.contains('\r') && !t.contains('\n'))
+    {
+        Some(body_terms.iter().map(|t| AsciiBmh::new(t)).collect())
+    } else {
+        None
+    };
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let chunk = files.len().div_ceil(nthreads).max(1);
+    let keep_bytes = !files_only && k > 0;
+    let parts: Vec<(usize, BinaryHeap<SearchHit>)> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let bmhs = ascii_bmhs.as_deref();
+        for part in files.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                let mut local_total = 0usize;
+                let mut top: BinaryHeap<SearchHit> = BinaryHeap::new();
+                let mut read_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+                for fp in part {
+                    let Some((score, rel)) =
+                        score_one(fp, root, path_terms, body_terms, bmhs, &mut read_buf)
+                    else {
+                        continue;
+                    };
+                    local_total += 1;
+                    if k == 0 {
+                        continue;
+                    }
+                    if top.len() < k {
+                        top.push(SearchHit {
+                            score,
+                            rel,
+                            raw: if keep_bytes {
+                                read_buf.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    } else if let Some(worst) = top.peek() {
+                        if cmp_best_first(score, &rel, worst.score, &worst.rel).is_lt() {
+                            top.pop();
+                            top.push(SearchHit {
+                                score,
+                                rel,
+                                raw: if keep_bytes {
+                                    read_buf.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                            });
+                        }
+                    }
+                }
+                (local_total, top)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    let mut total = 0usize;
+    let mut merged: BinaryHeap<SearchHit> = BinaryHeap::new();
+    for (local_total, top) in parts {
+        total += local_total;
+        for hit in top {
+            if merged.len() < k {
+                merged.push(hit);
+            } else if let Some(worst) = merged.peek() {
+                if hit < *worst {
+                    merged.pop();
+                    merged.push(hit);
+                }
+            }
+        }
+    }
+    (total, merged.into_sorted_vec())
 }
 
 fn cmd_search(args: &[String], orig: &[String]) -> ! {
@@ -282,40 +517,10 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     let body_terms: Vec<&String> = terms.iter().filter(|t| !t.contains('/')).collect();
     // Parallel scan: per-file open+read dominates warm-cache time (measured
     // 2026-08-27: ~72% of wall). Chunk the file list across threads; scoring is
-    // pure per-file, and the final sort restores the deterministic order, so
+    // pure per-file, and the bounded merge restores the deterministic order, so
     // output is byte-identical to the sequential form (engine-parity-tested).
-    let nthreads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
-    let chunk = files.len().div_ceil(nthreads).max(1);
-    let mut hits: Vec<(usize, String, String)> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for part in files.chunks(chunk) {
-            let root = &root;
-            let path_terms = &path_terms;
-            let body_terms = &body_terms;
-            handles.push(s.spawn(move || {
-                let mut local: Vec<(usize, String, String)> = Vec::new();
-                for fp in part {
-                    if let Some(h) = score_one(fp, root, path_terms, body_terms, w) {
-                        local.push(h);
-                    }
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    #[allow(unreachable_code)]
-    hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.len().cmp(&b.1.len()))
-            .then(a.1.cmp(&b.1))
-    });
+    let (total_hits, winners) =
+        search_files(&root, &files, &path_terms, &body_terms, k, files_only);
     // Zero hits is python's to answer, not ours. python emits a phrase hint
     // ("matched as ONE phrase ... retry unquoted") that this engine does not
     // implement; printing a bare "(0 of 0 matches)" here silently un-ships that
@@ -338,7 +543,7 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     // "Multi-word" is python's `len(t.split()) > 1`: str.split() also breaks
     // on U+001C..U+001F, which char::is_whitespace does not count.
     let py_space = err::py_space;
-    if hits.is_empty()
+    if total_hits == 0
         && !readpath::from_py()
         && terms
             .iter()
@@ -350,7 +555,7 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
         std::env::set_var("VV_NATIVE_ZERO", std::process::id().to_string());
         exec_python(orig);
     }
-    let shown = hits.len().min(k);
+    let shown = winners.len();
     // Build the full output once and emit it in one shot: out_bytes must be
     // the byte length of what was actually written (headings, snippets,
     // trailer), not the hit count -- readpath::run's arms all emit(&buf)
@@ -358,16 +563,20 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     let mut buf = String::new();
     if files_only {
         // --files: matching paths only, same ranking, same trailer (parity-pinned).
-        for (_score, rel, _snip) in hits.iter().take(k) {
-            buf.push_str(rel);
+        for hit in &winners {
+            buf.push_str(&hit.rel);
             buf.push('\n');
         }
     } else {
-        for (score, rel, snip) in hits.iter().take(k) {
-            buf.push_str(&format!("== {} (score {})\n{}\n\n", rel, score, snip));
+        for hit in &winners {
+            let snip = build_snippet_from_bytes(&hit.raw, &body_terms, w);
+            buf.push_str(&format!(
+                "== {} (score {})\n{}\n\n",
+                hit.rel, hit.score, snip
+            ));
         }
     }
-    buf.push_str(&format!("({} of {} matches)\n", shown, hits.len()));
+    buf.push_str(&format!("({} of {} matches)\n", shown, total_hits));
     let n = readpath::emit(&buf);
     // Python delegates search to this binary with VV_FROM_PY set and logs its
     // own row at exit (cmd_search in vv_impl.py) -- logging here too would
@@ -379,43 +588,12 @@ fn cmd_search(args: &[String], orig: &[String]) -> ! {
     exit(0);
 }
 
-/// find `pat` in `chars` at or after `start` (char positions, not bytes)
-fn find_seq(chars: &[char], start: usize, pat: &[char]) -> Option<usize> {
-    if chars.len() < pat.len() {
-        return None;
-    }
-    (start..=chars.len() - pat.len()).find(|&i| chars[i..i + pat.len()] == *pat)
-}
-
-/// mask every <!-- --> span from `pos` onward; sets `in_comment` on an unclosed opener
-fn mask_comments(masked: &mut [char], pos: &mut usize, in_comment: &mut bool) {
-    let opener = ['<', '!', '-', '-'];
-    let closer = ['-', '-', '>'];
-    while let Some(s) = find_seq(masked, *pos, &opener) {
-        match find_seq(masked, s + 4, &closer) {
-            Some(e) => {
-                for k in s..e + 3 {
-                    masked[k] = '\u{0}';
-                }
-                *pos = e + 3;
-            }
-            None => {
-                let n = masked.len();
-                for k in s..n {
-                    masked[k] = '\u{0}';
-                }
-                *in_comment = true;
-                break;
-            }
-        }
-    }
-}
-
 /// Emit every active wikilink/markdown-link target in the vault as TSV:
 ///   <rel-path>\t<line-1-based>\t<kind: w|m>\t<target>
 /// "Active" excludes fenced blocks (own-marker close) and inline code spans.
 /// Frontmatter is NOT excluded: `related:` links there are real links.
 fn cmd_linkscan(args: &[String]) {
+    use std::fmt::Write as _;
     // --grep <needle>: emit only rows whose target contains <needle> (case-insensitive).
     // Rust does the I/O and parsing (the expensive part); the caller keeps the semantics
     // (ambiguity, .md equivalence, relative resolution) so there is no duplicated meaning.
@@ -428,204 +606,55 @@ fn cmd_linkscan(args: &[String]) {
     let mut files = Vec::new();
     walk_ex(&root, &mut files, false); // graph sees everything
     files.sort();
-    let mut buf = String::with_capacity(1 << 20);
-    for fp in &files {
-        // non-UTF-8 is decoded lossily and scanned (the link grammar is ASCII;
-        // python refuses to REWRITE such a note at plan time); only an I/O
-        // failure is a `u` row — incomplete evidence, never a vanished note
-        let text = match read_lossy(fp) {
-            Some(t) => t,
-            None => {
-                println!(
-                    "{}\t0\tu\t",
-                    fp.strip_prefix(&root).unwrap_or(fp).to_string_lossy()
-                );
-                continue;
-            }
-        };
-        let rel = fp
-            .strip_prefix(&root)
-            .unwrap_or(fp)
-            .to_string_lossy()
-            .to_string();
-        let lines: Vec<&str> = text.split('\n').collect();
-
-        // frontmatter bounds (BOM tolerant) — used only to start fence scanning after it
-        let mut fm_end = 0usize;
-        if !lines.is_empty()
-            && lines[0]
-                .trim_start_matches('\u{feff}')
-                .trim_end_matches('\r')
-                == "---"
-        {
-            for i in 1..lines.len() {
-                if lines[i].trim_end_matches('\r') == "---" {
-                    fm_end = i + 1;
-                    break;
-                }
-            }
-        }
-        let mut marker: Option<(char, usize)> = None;
-        let mut in_comment = false;
-        for (i, raw) in lines.iter().enumerate() {
-            let raw = raw.trim_end_matches('\r'); // CRLF must not defeat fence detection
-                                                  // an OPEN comment owns the line — no fence transitions until --> (probed
-                                                  // against Obsidian 2026-08-26: a ``` inside a comment is literal text)
-            if !in_comment {
-                // fence indent = ASCII spaces only (parity with vv.py's `^ {0,3}`;
-                // NBSP/tab is not fence indent, and byte-vs-char counting can't drift)
-                let indent = raw.chars().take_while(|&c| c == ' ').count();
-                let trimmed = &raw[indent..];
-                // CommonMark: a fence closes only on its own char AND a run >= the opener's
-                let fence: Option<(char, usize, &str)> =
-                    if indent <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-                        let c = trimmed.chars().next().unwrap();
-                        let n = trimmed.chars().take_while(|&x| x == c).count();
-                        Some((c, n, &trimmed[n..]))
-                    } else {
-                        None
-                    };
-                let mut line_fenced = false;
-                if i >= fm_end {
-                    match (marker, fence) {
-                        // CommonMark: a backtick fence's info string may not
-                        // contain backticks — ```code``` is an inline span
-                        (None, Some((c, n, rest))) if c == '~' || !rest.contains('`') => {
-                            marker = Some((c, n));
-                            line_fenced = true;
-                        }
-                        (None, Some(_)) => {}
-                        (Some((mc, mn)), Some((c, n, rest)))
-                            if c == mc && n >= mn && rest.trim().is_empty() =>
-                        {
-                            marker = None;
-                            line_fenced = true;
-                        }
-                        (Some(_), _) => line_fenced = true,
-                        _ => {}
-                    }
-                }
-                if line_fenced {
-                    continue;
-                }
-            }
-            // mask inline code spans (CommonMark: a run of N backticks closes on a run
-            // of exactly N)
-            let chars: Vec<char> = raw.chars().collect();
-            let mut masked: Vec<char> = chars.clone();
-            let mut ci = 0usize;
-            while ci < chars.len() {
-                if chars[ci] == '`' {
-                    let mut n = 0usize;
-                    while ci + n < chars.len() && chars[ci + n] == '`' {
-                        n += 1;
-                    }
-                    // find a closing run of exactly n backticks
-                    let mut j = ci + n;
-                    let mut close: Option<usize> = None;
-                    while j < chars.len() {
-                        if chars[j] == '`' {
-                            let mut m = 0usize;
-                            while j + m < chars.len() && chars[j + m] == '`' {
-                                m += 1;
-                            }
-                            if m == n {
-                                close = Some(j);
-                                break;
-                            }
-                            j += m;
-                        } else {
-                            j += 1;
-                        }
-                    }
-                    if let Some(c) = close {
-                        for k in ci..c + n {
-                            masked[k] = '\u{0}';
-                        }
-                        ci = c + n;
-                        continue;
-                    }
-                    ci += n;
-                    continue;
-                }
-                ci += 1;
-            }
-            // HTML comments: Obsidian does not index links inside <!-- --> (it DOES
-            // inside its own %% comments) — mirrors html_comment_spans() in vv.py.
-            if in_comment {
-                match find_seq(&masked, 0, &['-', '-', '>']) {
-                    None => {
-                        continue; // whole line inside a comment
-                    }
-                    Some(e) => {
-                        for k in 0..e + 3 {
-                            masked[k] = '\u{0}';
-                        }
-                        in_comment = false;
-                        let mut pos = e + 3;
-                        mask_comments(&mut masked, &mut pos, &mut in_comment);
-                    }
-                }
-            } else {
-                let mut pos = 0usize;
-                mask_comments(&mut masked, &mut pos, &mut in_comment);
-            }
-            let masked: String = masked.into_iter().collect();
-            // [[wikilink]] / ![[embed]]
-            let b: Vec<char> = masked.chars().collect();
-            let mut j = 0usize;
-            while j + 1 < b.len() {
-                if b[j] == '[' && b[j + 1] == '[' {
-                    if let Some(end) =
-                        (j + 2..b.len().saturating_sub(1)).find(|&k| b[k] == ']' && b[k + 1] == ']')
-                    {
-                        let inner: String = b[j + 2..end].iter().collect();
-                        let seg = inner.split(['|', '#']).next().unwrap_or("").trim();
-                        // exactly ONE trailing backslash is consumed at a boundary:
-                        // [[Note\|alias]] escapes the alias pipe, [[Note\]] resolves to
-                        // Note; a second backslash stays in the target and resolves to
-                        // nothing (probed against Obsidian 2026-08-26). Mirrors
-                        // wiki_target() in vv.py.
-                        let target = seg
-                            .strip_suffix('\\')
-                            .map(str::trim_end)
-                            .unwrap_or(seg)
-                            .to_string();
-                        // a target overlapping a masked region (inline code / HTML
-                        // comment) is not a link — the NUL bytes are the evidence
-                        if !target.is_empty()
-                            && !target.contains('\u{0}')
-                            && needle
-                                .as_ref()
-                                .is_none_or(|n| target.to_lowercase().contains(n.as_str()))
-                        {
-                            buf.push_str(&format!("{}\t{}\tw\t{}\n", rel, i + 1, target));
-                        }
-                        j = end + 2;
-                        continue;
-                    }
-                }
-                // ](path.md)
-                // a ] preceded by ] is a wikilink closer, never [text]( —
-                // mirrors MDLINK_RE's (?<!\]) lookbehind in vv.py
-                if b[j] == ']' && b[j + 1] == '(' && (j == 0 || b[j - 1] != ']') {
-                    if let Some(end) = (j + 2..b.len()).find(|&k| b[k] == ')') {
-                        let inner: String = b[j + 2..end].iter().collect();
-                        if inner.ends_with(".md")
-                            && !inner.contains(char::is_whitespace)
-                            && !inner.contains('\u{0}')
-                        {
-                            buf.push_str(&format!("{}\t{}\tm\t{}\n", rel, i + 1, inner));
-                        }
-                        j = end + 1;
-                        continue;
-                    }
-                }
-                j += 1;
-            }
-        }
+    if files.is_empty() {
+        return;
     }
-    print!("{}", buf);
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(files.len())
+        .max(1);
+    let chunk = files.len().div_ceil(nthreads).max(1);
+    let parts: Vec<String> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(nthreads);
+        let root_ref = root.as_path();
+        let needle_ref = needle.as_deref();
+        for part in files.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                let mut local = String::with_capacity(1 << 16);
+                for fp in part {
+                    let rel = fp.strip_prefix(root_ref).unwrap_or(fp).to_string_lossy();
+                    // non-UTF-8 is decoded lossily and scanned (the link grammar is ASCII;
+                    // python refuses to REWRITE such a note at plan time); only an I/O
+                    // failure is a `u` row — incomplete evidence, never a vanished note
+                    let Some(text) = read_lossy(fp) else {
+                        let _ = writeln!(local, "{}\t0\tu\t", rel);
+                        continue;
+                    };
+                    for (line_no, kind, target) in graph::active_links_lines(&text) {
+                        if kind == 'w'
+                            && needle_ref.is_some_and(|n| !target.to_lowercase().contains(n))
+                        {
+                            continue;
+                        }
+                        let _ = writeln!(local, "{}\t{}\t{}\t{}", rel, line_no, kind, target);
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    for p in parts {
+        print!("{}", p);
+    }
 }
 
 /// Where the python entry and its interpreter are, for BOTH hand-off
@@ -864,5 +893,92 @@ fn main() {
             eprintln!("usage: vv COMMAND [ARGS] — next: vv --help for the command list");
             exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{build_snippet_from_bytes, search_files};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("vv-search-{}-{}-{}", tag, std::process::id(), ns));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn search_snippet_matches_scored_read_after_edit_or_delete() {
+        let dir = make_temp_dir("concurrent");
+        let edited = dir.join("Edited.md");
+        let removed = dir.join("Removed.md");
+        fs::write(
+            &edited,
+            "# Edited\r\n\r\nNeedleOne appears twice: NeedleOne.\r\n",
+        )
+        .unwrap();
+        fs::write(&removed, "# Removed\n\nNeedleOne once.\n").unwrap();
+
+        let files = vec![edited.clone(), removed.clone()];
+        let term = "needleone".to_string();
+        let body_terms = vec![&term];
+        let (total, winners) = search_files(&dir, &files, &[], &body_terms, 5, false);
+        assert_eq!(total, 2);
+        assert_eq!(winners.len(), 2);
+        assert_eq!(winners[0].rel, "Edited.md");
+        assert_eq!(winners[0].score, 2);
+        assert_eq!(winners[1].rel, "Removed.md");
+        assert_eq!(winners[1].score, 1);
+
+        // Mutate and delete both files BEFORE snippet rendering: snippets MUST
+        // still come from the scored bytes rather than reopening disk.
+        fs::write(&edited, "# Edited\n\nCompletely unrelated rewrite.\n").unwrap();
+        fs::remove_file(&removed).unwrap();
+
+        let snip_edited = build_snippet_from_bytes(&winners[0].raw, &body_terms, 200);
+        let snip_removed = build_snippet_from_bytes(&winners[1].raw, &body_terms, 200);
+        assert!(
+            snip_edited.contains("NeedleOne") && !snip_edited.contains('\r'),
+            "expected CRLF-normalized scored snippet, got: {:?}",
+            snip_edited
+        );
+        assert!(
+            snip_removed.contains("NeedleOne"),
+            "expected non-empty scored snippet after delete, got: {:?}",
+            snip_removed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_top_k_preserves_deterministic_tie_order() {
+        let dir = make_temp_dir("tiebreak");
+        let paths = [
+            dir.join("longer-name.md"),
+            dir.join("b.md"),
+            dir.join("a.md"),
+            dir.join("top.md"),
+        ];
+        fs::write(&paths[0], "hit\n").unwrap();
+        fs::write(&paths[1], "hit\n").unwrap();
+        fs::write(&paths[2], "hit\n").unwrap();
+        fs::write(&paths[3], "hit hit\n").unwrap();
+
+        let term = "hit".to_string();
+        let body_terms = vec![&term];
+        let (total, winners) = search_files(&dir, &paths, &[], &body_terms, 3, true);
+        assert_eq!(total, 4);
+        let rels: Vec<&str> = winners.iter().map(|h| h.rel.as_str()).collect();
+        assert_eq!(rels, vec!["top.md", "a.md", "b.md"]);
+        assert!(winners.iter().all(|h| h.raw.is_empty()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

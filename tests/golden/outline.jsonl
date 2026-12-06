@@ -5,8 +5,8 @@
 {"argv": ["outline", "Bom.md"], "exit": 0, "files": {}, "id": "outline/bom", "served": "native", "stderr": "", "stdin": null, "stdout": "H0\t-\t(preamble)\t22B\t8988861b\nH1\t#\tBom\t12B\t571e6783\n"}
 {"argv": ["outline", "Crlf.md"], "exit": 0, "files": {}, "id": "outline/crlf", "served": "native", "stderr": "", "stdin": null, "stdout": "H0\t-\t(preamble)\t37B\tf33b990c\nH1\t#\tCrlf\t9B\t9c7674dd\nH2\t##\tLog\t15B\tbfdee333\n"}
 {"argv": ["outline", "Café — Ünï"], "exit": 0, "files": {}, "id": "outline/non-ascii-name", "served": "native", "stderr": "", "stdin": null, "stdout": "H0\t-\t(preamble)\t19B\t58adfac2\nH1\t#\tCafé — Ünï\t45B\t75dfa743\n"}
-{"argv": ["outline", "Nope"], "exit": 1, "files": {}, "id": "outline/not-found", "served": "handoff", "stderr": "not-found: no note matches 'Nope'\n", "stdin": null, "stdout": ""}
-{"argv": ["outline", "Sollo"], "exit": 1, "files": {}, "id": "outline/not-found-near", "served": "handoff", "stderr": "not-found: no note matches 'Sollo'\ndid you mean: Solo\n", "stdin": null, "stdout": ""}
+{"argv": ["outline", "Nope"], "exit": 1, "files": {}, "id": "outline/not-found", "served": "native", "stderr": "not-found: no note matches 'Nope'\n", "stdin": null, "stdout": ""}
+{"argv": ["outline", "Sollo"], "exit": 1, "files": {}, "id": "outline/not-found-near", "served": "native", "stderr": "not-found: no note matches 'Sollo'\ndid you mean: Solo\n", "stdin": null, "stdout": ""}
 {"argv": ["outline", "Twin"], "exit": 1, "files": {}, "id": "outline/ambiguous-name", "served": "native", "stderr": "ambiguous: Area/Twin.md | Notes/Twin.md — next: vv resolve Area/Twin.md\n", "stdin": null, "stdout": ""}
 {"argv": ["outline", "202"], "exit": 1, "files": {}, "id": "outline/ambiguous-id", "served": "native", "stderr": "ambiguous: 202 matches 2 notes: Other/202 - Dup two.md | Work/202 - Dup one.md — next: vv resolve 'Other/202 - Dup two.md'\n", "stdin": null, "stdout": ""}
 {"argv": ["outline", "../outside.md"], "exit": 1, "files": {}, "id": "outline/escape", "served": "native", "stderr": "escape: path leaves the vault: ../outside.md\n", "stdin": null, "stdout": ""}

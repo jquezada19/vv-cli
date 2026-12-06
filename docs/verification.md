@@ -37,8 +37,8 @@ Three instruments measure the port from two engines to one:
 - **Golden vectors** (`tests/golden/`): 214 recorded cases of what Python
   answers. Each is marked `native` (the binary must give the same bytes with
   no interpreter started), `handoff` (the binary must hand the call to Python
-  untouched) or a recorded divergence. At 3.3.0: 141 native, 70 hand-off, 3
-  divergent. Both directions are enforced, and the marking is generated from
+  untouched) or a recorded divergence. Current split: 159 native, 55 hand-off,
+  0 divergent. Both directions are enforced, and the marking is generated from
   observed behaviour, so porting a case means implementing it, regenerating
   and reviewing the change.
 - **A mutation runner** (`bench/mutate.py`), run separately from the gate: 54
@@ -46,12 +46,10 @@ Three instruments measure the port from two engines to one:
   named check red. A guard that can be removed with the suite still green is
   the finding.
 - **Difflib vectors** (`tests/difflib/`): 2,571 answers from CPython's real
-  `difflib`, replayed through the Rust port by `cargo test`. The port is
-  tested but not yet called by any command.
+  `difflib`, replayed through the Rust port by `cargo test` and wired into
+  `readpath::resolve` for native `did you mean:` suggestions.
 
-The three recorded divergences: native `search` keeps the carriage returns of
-a CRLF note in its snippet, and two successful native `patch` calls name the
-section by outline id where Python echoes the selector that was typed.
+`known-divergences.jsonl` is empty (0 divergences).
 
 ## Faults and crashes
 

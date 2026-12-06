@@ -32,35 +32,77 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
 }
 
 // ---------------------------------------------------------------------------
-// link lexer — mirrors cmd_linkscan's char-scan engine in main.rs (the tested
-// parity anchor for masked_lines/link_targets_in/strip_inline_code), minus
-// the TSV/line-number bookkeeping the graph commands don't need. Duplicated
-// here because main.rs's version is a private fn.
+// link lexer — single-pass byte-level classifier + zero-alloc fast path
+// (shared by graph.rs, cache.rs, and main.rs::cmd_linkscan).
+// All delimiters (` `, `` ` ``, `~`, `<!--`, `-->`, `[[`, `]]`, `](`, `)`)
+// are 7-bit ASCII bytes (< 0x80), which never occur inside multi-byte UTF-8
+// sequences, so byte-indexed masking with 0u8 preserves UTF-8 validity and
+// matches the char-level CommonMark/Obsidian rules byte-for-byte.
 // ---------------------------------------------------------------------------
 
-fn find_seq(chars: &[char], start: usize, pat: &[char]) -> Option<usize> {
-    if chars.len() < pat.len() {
+fn find_bytes(hay: &[u8], start: usize, pat: &[u8]) -> Option<usize> {
+    if hay.len() < pat.len() || start + pat.len() > hay.len() {
         return None;
     }
-    (start..=chars.len() - pat.len()).find(|&i| chars[i..i + pat.len()] == *pat)
+    let first = pat[0];
+    let mut i = start;
+    let last = hay.len() - pat.len();
+    while i <= last {
+        if hay[i] == first && &hay[i..i + pat.len()] == pat {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
-fn mask_comments(masked: &mut [char], pos: &mut usize, in_comment: &mut bool) {
-    let opener = ['<', '!', '-', '-'];
-    let closer = ['-', '-', '>'];
-    while let Some(s) = find_seq(masked, *pos, &opener) {
-        match find_seq(masked, s + 4, &closer) {
-            Some(e) => {
-                for k in s..e + 3 {
-                    masked[k] = '\u{0}';
+fn mask_inline_code_bytes(masked: &mut [u8]) {
+    let len = masked.len();
+    let mut ci = 0usize;
+    while ci < len {
+        if masked[ci] == b'`' {
+            let mut n = 1usize;
+            while ci + n < len && masked[ci + n] == b'`' {
+                n += 1;
+            }
+            let mut j = ci + n;
+            let mut close: Option<usize> = None;
+            while j < len {
+                if masked[j] == b'`' {
+                    let mut m = 1usize;
+                    while j + m < len && masked[j + m] == b'`' {
+                        m += 1;
+                    }
+                    if m == n {
+                        close = Some(j);
+                        break;
+                    }
+                    j += m;
+                } else {
+                    j += 1;
                 }
+            }
+            if let Some(c) = close {
+                masked[ci..c + n].fill(0);
+                ci = c + n;
+                continue;
+            }
+            ci += n;
+            continue;
+        }
+        ci += 1;
+    }
+}
+
+fn mask_comments_bytes(masked: &mut [u8], pos: &mut usize, in_comment: &mut bool) {
+    while let Some(s) = find_bytes(masked, *pos, b"<!--") {
+        match find_bytes(masked, s + 4, b"-->") {
+            Some(e) => {
+                masked[s..e + 3].fill(0);
                 *pos = e + 3;
             }
             None => {
-                let n = masked.len();
-                for k in s..n {
-                    masked[k] = '\u{0}';
-                }
+                masked[s..].fill(0);
                 *in_comment = true;
                 break;
             }
@@ -68,45 +110,81 @@ fn mask_comments(masked: &mut [char], pos: &mut usize, in_comment: &mut bool) {
     }
 }
 
-/// Active [[wiki]] / ](path.md) link targets in `text`: kind 'w' or 'm'.
-/// Fenced blocks (own-marker close), inline code spans and HTML comments are
-/// excluded, matching link_targets_in/masked_lines in vv_impl.py.
-pub fn active_links(text: &str) -> Vec<(char, String)> {
-    let mut result = Vec::new();
-    let lines: Vec<&str> = text.split('\n').collect();
+fn extract_links_from_str(s: &str, line_no: usize, emit: &mut impl FnMut(usize, char, String)) {
+    let b = s.as_bytes();
+    let mut j = 0usize;
+    while j + 1 < b.len() {
+        if b[j] == b'[' && b[j + 1] == b'[' {
+            if let Some(end) = find_bytes(b, j + 2, b"]]") {
+                let inner = &s[j + 2..end];
+                let seg = inner.split(['|', '#']).next().unwrap_or("").trim();
+                let target = seg.strip_suffix('\\').map(str::trim_end).unwrap_or(seg);
+                if !target.is_empty() && !target.as_bytes().contains(&0) {
+                    emit(line_no, 'w', target.to_string());
+                }
+                j = end + 2;
+                continue;
+            }
+        }
+        if b[j] == b']' && b[j + 1] == b'(' && (j == 0 || b[j - 1] != b']') {
+            if let Some(off) = b[j + 2..].iter().position(|&c| c == b')') {
+                let end = j + 2 + off;
+                let inner = &s[j + 2..end];
+                if inner.ends_with(".md")
+                    && !inner.contains(char::is_whitespace)
+                    && !inner.as_bytes().contains(&0)
+                {
+                    emit(line_no, 'm', inner.to_string());
+                }
+                j = end + 1;
+                continue;
+            }
+        }
+        j += 1;
+    }
+}
+
+fn for_each_active_link(text: &str, mut emit: impl FnMut(usize, char, String)) {
+    // Frontmatter bounds (BOM tolerant), zero-alloc scan.
     let mut fm_end = 0usize;
-    if !lines.is_empty()
-        && lines[0]
-            .trim_start_matches('\u{feff}')
-            .trim_end_matches('\r')
-            == "---"
     {
-        for i in 1..lines.len() {
-            if lines[i].trim_end_matches('\r') == "---" {
-                fm_end = i + 1;
-                break;
+        let mut it = text.split('\n');
+        if let Some(first) = it.next() {
+            if first.trim_start_matches('\u{feff}').trim_end_matches('\r') == "---" {
+                for (idx, l) in it.enumerate() {
+                    if l.trim_end_matches('\r') == "---" {
+                        fm_end = idx + 2;
+                        break;
+                    }
+                }
             }
         }
     }
-    let mut marker: Option<(char, usize)> = None;
+    let mut marker: Option<(u8, usize)> = None;
     let mut in_comment = false;
-    for (i, raw) in lines.iter().enumerate() {
+    let mut masked_buf: Vec<u8> = Vec::new();
+    for (i, raw) in text.split('\n').enumerate() {
         let raw = raw.trim_end_matches('\r');
+        let bytes = raw.as_bytes();
         if !in_comment {
-            let indent = raw.chars().take_while(|&c| c == ' ').count();
+            let indent = bytes.iter().take_while(|&&b| b == b' ').count();
             let trimmed = &raw[indent..];
-            let fence: Option<(char, usize, &str)> =
-                if indent <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-                    let c = trimmed.chars().next().unwrap();
-                    let n = trimmed.chars().take_while(|&x| x == c).count();
-                    Some((c, n, &trimmed[n..]))
-                } else {
-                    None
-                };
+            let tb = trimmed.as_bytes();
+            let fence: Option<(u8, usize, &str)> = if indent <= 3
+                && tb.len() >= 3
+                && ((tb[0] == b'`' && tb[1] == b'`' && tb[2] == b'`')
+                    || (tb[0] == b'~' && tb[1] == b'~' && tb[2] == b'~'))
+            {
+                let c = tb[0];
+                let n = tb.iter().take_while(|&&x| x == c).count();
+                Some((c, n, &trimmed[n..]))
+            } else {
+                None
+            };
             let mut line_fenced = false;
             if i >= fm_end {
                 match (marker, fence) {
-                    (None, Some((c, n, rest))) if c == '~' || !rest.contains('`') => {
+                    (None, Some((c, n, rest))) if c == b'~' || !rest.as_bytes().contains(&b'`') => {
                         marker = Some((c, n));
                         line_fenced = true;
                     }
@@ -125,100 +203,141 @@ pub fn active_links(text: &str) -> Vec<(char, String)> {
                 continue;
             }
         }
-        let chars: Vec<char> = raw.chars().collect();
-        let mut masked: Vec<char> = chars.clone();
-        let mut ci = 0usize;
-        while ci < chars.len() {
-            if chars[ci] == '`' {
-                let mut n = 0usize;
-                while ci + n < chars.len() && chars[ci + n] == '`' {
-                    n += 1;
+        // Single-pass byte-level classifier for this line.
+        let mut has_backtick = false;
+        let mut has_lt = false;
+        let mut has_link = false;
+        let mut prev = 0u8;
+        for &b in bytes {
+            match b {
+                b'`' => has_backtick = true,
+                b'<' => has_lt = true,
+                b'[' if prev == b'[' => has_link = true,
+                b'(' if prev == b']' => has_link = true,
+                _ => {}
+            }
+            prev = b;
+        }
+        if !in_comment {
+            if !has_backtick && !has_lt {
+                if has_link {
+                    extract_links_from_str(raw, i + 1, &mut emit);
                 }
-                let mut j = ci + n;
-                let mut close: Option<usize> = None;
-                while j < chars.len() {
-                    if chars[j] == '`' {
-                        let mut m = 0usize;
-                        while j + m < chars.len() && chars[j + m] == '`' {
-                            m += 1;
-                        }
-                        if m == n {
-                            close = Some(j);
-                            break;
-                        }
-                        j += m;
-                    } else {
-                        j += 1;
-                    }
-                }
-                if let Some(c) = close {
-                    for k in ci..c + n {
-                        masked[k] = '\u{0}';
-                    }
-                    ci = c + n;
-                    continue;
-                }
-                ci += n;
                 continue;
             }
-            ci += 1;
+            if !has_lt && !has_link {
+                // Inline code cannot span lines and there are no comments or links.
+                continue;
+            }
+        } else if !has_backtick && find_bytes(bytes, 0, b"-->").is_none() {
+            // Whole line inside an open HTML comment, no backticks that could mask `-->`.
+            continue;
+        }
+        masked_buf.clear();
+        masked_buf.extend_from_slice(bytes);
+        if has_backtick {
+            mask_inline_code_bytes(&mut masked_buf);
         }
         if in_comment {
-            match find_seq(&masked, 0, &['-', '-', '>']) {
-                None => {
-                    continue;
-                }
+            match find_bytes(&masked_buf, 0, b"-->") {
+                None => continue,
                 Some(e) => {
-                    for k in 0..e + 3 {
-                        masked[k] = '\u{0}';
-                    }
+                    masked_buf[..e + 3].fill(0);
                     in_comment = false;
                     let mut pos = e + 3;
-                    mask_comments(&mut masked, &mut pos, &mut in_comment);
+                    mask_comments_bytes(&mut masked_buf, &mut pos, &mut in_comment);
                 }
             }
-        } else {
+        } else if has_lt {
             let mut pos = 0usize;
-            mask_comments(&mut masked, &mut pos, &mut in_comment);
+            mask_comments_bytes(&mut masked_buf, &mut pos, &mut in_comment);
         }
-        let b: Vec<char> = masked;
-        let mut j = 0usize;
-        while j + 1 < b.len() {
-            if b[j] == '[' && b[j + 1] == '[' {
-                if let Some(end) =
-                    (j + 2..b.len().saturating_sub(1)).find(|&k| b[k] == ']' && b[k + 1] == ']')
-                {
-                    let inner: String = b[j + 2..end].iter().collect();
-                    let seg = inner.split(['|', '#']).next().unwrap_or("").trim();
-                    let target = seg
-                        .strip_suffix('\\')
-                        .map(str::trim_end)
-                        .unwrap_or(seg)
-                        .to_string();
-                    if !target.is_empty() && !target.contains('\u{0}') {
-                        result.push(('w', target));
-                    }
-                    j = end + 2;
-                    continue;
-                }
+        if has_link {
+            if let Ok(s) = std::str::from_utf8(&masked_buf) {
+                extract_links_from_str(s, i + 1, &mut emit);
             }
-            if b[j] == ']' && b[j + 1] == '(' && (j == 0 || b[j - 1] != ']') {
-                if let Some(end) = (j + 2..b.len()).find(|&k| b[k] == ')') {
-                    let inner: String = b[j + 2..end].iter().collect();
-                    if inner.ends_with(".md")
-                        && !inner.contains(char::is_whitespace)
-                        && !inner.contains('\u{0}')
-                    {
-                        result.push(('m', inner));
-                    }
-                    j = end + 1;
-                    continue;
-                }
-            }
-            j += 1;
         }
     }
+}
+
+/// Active [[wiki]] / ](path.md) link targets with 1-based line numbers.
+/// Shared by `cmd_linkscan` in main.rs.
+pub fn active_links_lines(text: &str) -> Vec<(usize, char, String)> {
+    let mut result = Vec::new();
+    for_each_active_link(text, |line_no, kind, target| {
+        result.push((line_no, kind, target));
+    });
     result
+}
+
+/// Active [[wiki]] / ](path.md) link targets in `text`: kind 'w' or 'm'.
+/// Fenced blocks (own-marker close), inline code spans and HTML comments are
+/// excluded, matching link_targets_in/masked_lines in vv_impl.py.
+pub fn active_links(text: &str) -> Vec<(char, String)> {
+    let mut result = Vec::new();
+    for_each_active_link(text, |_line_no, kind, target| {
+        result.push((kind, target));
+    });
+    result
+}
+
+// ---------------------------------------------------------------------------
+// single-walk parallel open+fstat helper for cache-backed graph commands
+// ---------------------------------------------------------------------------
+
+fn walk_and_stat(vault: &Path) -> Option<(Vec<PathBuf>, HashMap<String, (u128, u64, u64)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let t0 = Instant::now();
+    let mut files = Vec::new();
+    if !crate::walk_checked(vault, &mut files, false, false) {
+        return None;
+    }
+    let stat_one = |p: &Path| -> Option<(String, (u128, u64, u64))> {
+        let f = fs::File::open(p).ok()?;
+        let md = f.metadata().ok()?;
+        let mt = (md.mtime() as u128) * 1_000_000_000 + (md.mtime_nsec() as u128);
+        let rp = rel_string(p, vault);
+        Some((rp, (mt, md.len(), md.ino())))
+    };
+    let mut disk: HashMap<String, (u128, u64, u64)> = HashMap::with_capacity(files.len());
+    if files.len() <= 8 {
+        for p in &files {
+            let (rp, st) = stat_one(p)?;
+            disk.insert(rp, st);
+        }
+    } else {
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(files.len())
+            .max(1);
+        let chunk = files.len().div_ceil(nthreads).max(1);
+        let parts: Option<Vec<Vec<(String, (u128, u64, u64))>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for part in files.chunks(chunk) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(part.len());
+                    for p in part {
+                        local.push(stat_one(p)?);
+                    }
+                    Some(local)
+                }));
+            }
+            let mut all = Vec::with_capacity(nthreads);
+            for h in handles {
+                all.push(h.join().ok()??);
+            }
+            Some(all)
+        });
+        for part in parts? {
+            for (rp, st) in part {
+                disk.insert(rp, st);
+            }
+        }
+    }
+    crate::cache::prof("walk_and_stat", t0);
+    Some((files, disk))
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +354,35 @@ fn rel_string(p: &Path, vault: &Path) -> String {
 fn basename_noext_lower(p: &Path) -> Option<String> {
     let name = p.file_name()?.to_str()?;
     Some(name.strip_suffix(".md").unwrap_or(name).to_lowercase())
+}
+
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0];
+        let first_upper = first.to_ascii_uppercase();
+        for i in 0..=h.len() - n.len() {
+            let b = h[i];
+            if (b == first || b == first_upper)
+                && h[i + 1..i + n.len()]
+                    .iter()
+                    .zip(&n[1..])
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
 }
 
 fn posix_dirname(p: &str) -> String {
@@ -330,6 +478,31 @@ fn basename_index(files: &[PathBuf]) -> HashMap<String, Vec<PathBuf>> {
     idx
 }
 
+fn bare_resolves_cands(from_fp: &Path, tgt_fp: &Path, cands: &[&PathBuf], vault: &Path) -> bool {
+    if cands.len() <= 1 {
+        return true;
+    }
+    let from_dir = from_fp.parent();
+    let same_dir: Vec<&PathBuf> = cands
+        .iter()
+        .copied()
+        .filter(|c| c.parent() == from_dir)
+        .collect();
+    let pool: &[&PathBuf] = if !same_dir.is_empty() {
+        &same_dir
+    } else {
+        cands
+    };
+    let winner = pool
+        .iter()
+        .min_by_key(|p| {
+            let r = rel_string(p, vault);
+            (r.chars().count(), r)
+        })
+        .unwrap();
+    **winner == *tgt_fp
+}
+
 fn bare_resolves(
     from_fp: &Path,
     tgt_fp: &Path,
@@ -347,38 +520,25 @@ fn bare_resolves(
     if cands.len() <= 1 {
         return true;
     }
-    let from_dir = from_fp.parent();
-    let same_dir: Vec<&PathBuf> = cands.iter().filter(|c| c.parent() == from_dir).collect();
-    let pool: Vec<&PathBuf> = if !same_dir.is_empty() {
-        same_dir
-    } else {
-        cands.iter().collect()
-    };
-    let winner = pool
-        .iter()
-        .min_by_key(|p| {
-            let r = rel_string(p, vault);
-            (r.chars().count(), r)
-        })
-        .unwrap();
-    **winner == *tgt_fp
+    let refs: Vec<&PathBuf> = cands.iter().collect();
+    bare_resolves_cands(from_fp, tgt_fp, &refs, vault)
 }
 
-fn link_matches(
+fn link_matches_cands(
     from_fp: &Path,
     kind: char,
     target: &str,
     tgt_fp: &Path,
     tgt_base: &str,
     tgt_rel_noext: &str,
-    idx: &HashMap<String, Vec<PathBuf>>,
+    tgt_cands: &[&PathBuf],
     vault: &Path,
 ) -> bool {
     if kind == 'w' {
         let t = target.trim().to_lowercase();
         let t_noext = t.strip_suffix(".md").unwrap_or(&t);
         if t_noext == tgt_base {
-            return bare_resolves(from_fp, tgt_fp, idx, vault);
+            return bare_resolves_cands(from_fp, tgt_fp, tgt_cands, vault);
         }
         return t_noext == tgt_rel_noext;
     }
@@ -419,31 +579,35 @@ fn cmd_backlinks(ref_: &str, vault: &Path, t0: Instant) -> Outcome {
         .unwrap_or(&tgt_rel)
         .to_lowercase();
 
-    let mut files = Vec::new();
-    if !crate::walk_checked(vault, &mut files, false, true) {
+    let Some((files, disk)) = walk_and_stat(vault) else {
         return Outcome::Fallback; // incomplete walk: python warns (read) or refuses (write)
-    }
-    let idx = basename_index(&files);
+    };
+    // Collect only notes sharing tgt_base instead of building a full basename_index.
+    let tgt_cands: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| basename_noext_lower(p).as_deref() == Some(tgt_base.as_str()))
+        .collect();
 
     let mut hits: HashSet<String> = HashSet::new();
-    if let Some(cachemap) = crate::cache::links_map(vault) {
+    if let Some(cachemap) = crate::cache::links_map_with_disk(vault, &disk) {
         for (rp, fl) in &cachemap {
-            let p = vault.join(rp);
-            if p == fp {
-                continue; // non-UTF-8 rows are lexed lossily, like python's scan_links
-            }
+            let mut joined: Option<PathBuf> = None;
             for (kind, target) in &fl.links {
-                if *kind == 'w' && !target.to_lowercase().contains(tgt_base.as_str()) {
+                if *kind == 'w' && !contains_icase(target, &tgt_base) {
                     continue;
                 }
-                if link_matches(
-                    &p,
+                let p = joined.get_or_insert_with(|| vault.join(rp));
+                if *p == fp {
+                    break; // non-UTF-8 rows are lexed lossily, like python's scan_links
+                }
+                if link_matches_cands(
+                    p,
                     *kind,
                     target,
                     &fp,
                     &tgt_base,
                     &tgt_rel_noext,
-                    &idx,
+                    &tgt_cands,
                     vault,
                 ) {
                     hits.insert(rp.clone());
@@ -452,40 +616,62 @@ fn cmd_backlinks(ref_: &str, vault: &Path, t0: Instant) -> Outcome {
             }
         }
     } else {
-        // cache doubtful: the parity-proven live scan, never a wrong answer
-        for p in &files {
-            if *p == fp {
-                continue;
+        // cache doubtful: parallel live scan, never a wrong answer
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(files.len())
+            .max(1);
+        let chunk = files.len().div_ceil(nthreads).max(1);
+        let found: Option<Vec<String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nthreads);
+            let fp_ref = &fp;
+            let tgt_base_ref = tgt_base.as_str();
+            let tgt_rel_noext_ref = tgt_rel_noext.as_str();
+            let tgt_cands_ref = &tgt_cands;
+            for part in files.chunks(chunk) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    for p in part {
+                        if p == fp_ref {
+                            continue;
+                        }
+                        let Some(text) = crate::read_lossy(p) else {
+                            continue;
+                        };
+                        for (kind, target) in active_links(&text) {
+                            if kind == 'w' && !contains_icase(&target, tgt_base_ref) {
+                                continue;
+                            }
+                            if link_matches_cands(
+                                p,
+                                kind,
+                                &target,
+                                fp_ref,
+                                tgt_base_ref,
+                                tgt_rel_noext_ref,
+                                tgt_cands_ref,
+                                vault,
+                            ) {
+                                local.push(rel_string(p, vault));
+                                break;
+                            }
+                        }
+                    }
+                    local
+                }));
             }
-            let rp = rel_string(p, vault);
-            if hits.contains(&rp) {
-                continue;
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().ok()?);
             }
-            // non-UTF-8 is scanned lossily (python parity: scan_links);
-            // an I/O failure was already recorded by the checked walk
-            let text = match crate::read_lossy(p) {
-                Some(t) => t,
-                None => continue,
-            };
-            for (kind, target) in active_links(&text) {
-                if kind == 'w' && !target.to_lowercase().contains(tgt_base.as_str()) {
-                    continue; // needle filter: scan_links(needle=tgt_base)
-                }
-                if link_matches(
-                    p,
-                    kind,
-                    &target,
-                    &fp,
-                    &tgt_base,
-                    &tgt_rel_noext,
-                    &idx,
-                    vault,
-                ) {
-                    hits.insert(rp.clone());
-                    break;
-                }
-            }
-        }
+            Some(all)
+        });
+        let Some(found) = found else {
+            return Outcome::Fallback;
+        };
+        hits.extend(found);
     }
     let mut sorted: Vec<String> = hits.into_iter().collect();
     sorted.sort();
@@ -579,51 +765,73 @@ fn cmd_orphans(folder: &str, vault: &Path, t0: Instant) -> Outcome {
             _ => return Outcome::Fallback,
         }
     };
-    let mut files = Vec::new();
-    if !crate::walk_checked(vault, &mut files, false, true) {
+    let Some((files, disk)) = walk_and_stat(vault) else {
         return Outcome::Fallback; // incomplete walk: python warns (read) or refuses (write)
-    }
+    };
     let idx = basename_index(&files);
 
     let mut path_targets: HashSet<String> = HashSet::new();
     let mut bare_by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    // cache-first: same rows the live loop would lex; non-UTF-8 files were
-    // lexed lossily, like python's scan_links (utf8_ok stays in the row format)
-    let cachemap = crate::cache::links_map(vault);
-    let mut cached_rows: Vec<(PathBuf, Vec<(char, String)>)> = Vec::new();
-    if let Some(cm) = &cachemap {
-        for (rp, fl) in cm {
-            cached_rows.push((vault.join(rp), fl.links.clone()));
-        }
-    }
-    let live_iter: Vec<(PathBuf, Vec<(char, String)>)> = if cachemap.is_some() {
-        cached_rows
-    } else {
-        files
-            .iter()
-            .filter_map(|p| crate::read_lossy(p).map(|text| (p.clone(), active_links(&text))))
-            .collect()
-    };
-    for (p, file_links) in &live_iter {
+    let mut record = |p: &Path, rp: &str, file_links: &[(char, String)]| {
         for (kind, target) in file_links {
-            let kind = *kind;
-            let target = target.clone();
             let tl = target.trim().to_lowercase();
-            if kind == 'm' {
+            if *kind == 'm' {
                 let dec = unquote(&tl);
-                let dec = dec.strip_suffix(".md").unwrap_or(&dec).to_string();
-                let rp = rel_string(p, vault);
-                let dirn = posix_dirname(&rp);
-                path_targets.insert(posix_normpath(&posix_join(&dirn, &dec)).to_lowercase());
-                path_targets.insert(posix_normpath(&dec).to_lowercase());
+                let dec = dec.strip_suffix(".md").unwrap_or(&dec);
+                let dirn = posix_dirname(rp);
+                path_targets.insert(posix_normpath(&posix_join(&dirn, dec)).to_lowercase());
+                path_targets.insert(posix_normpath(dec).to_lowercase());
                 continue;
             }
-            let tl2 = tl.strip_suffix(".md").unwrap_or(&tl).to_string();
+            let tl2 = tl.strip_suffix(".md").unwrap_or(&tl);
             if tl2.contains('/') {
-                path_targets.insert(tl2);
+                path_targets.insert(tl2.to_string());
             } else {
-                bare_by_name.entry(tl2).or_default().push(p.clone());
+                bare_by_name
+                    .entry(tl2.to_string())
+                    .or_default()
+                    .push(p.to_path_buf());
             }
+        }
+    };
+
+    if let Some(cm) = crate::cache::links_map_with_disk(vault, &disk) {
+        for (rp, fl) in &cm {
+            let p = vault.join(rp);
+            record(&p, rp, &fl.links);
+        }
+    } else {
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(files.len())
+            .max(1);
+        let chunk = files.len().div_ceil(nthreads).max(1);
+        let live: Option<Vec<(PathBuf, String, Vec<(char, String)>)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for part in files.chunks(chunk) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(part.len());
+                    for p in part {
+                        if let Some(text) = crate::read_lossy(p) {
+                            local.push((p.clone(), rel_string(p, vault), active_links(&text)));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().ok()?);
+            }
+            Some(all)
+        });
+        let Some(live) = live else {
+            return Outcome::Fallback;
+        };
+        for (p, rp, file_links) in &live {
+            record(p, rp, file_links);
         }
     }
 
@@ -664,33 +872,62 @@ fn cmd_orphans(folder: &str, vault: &Path, t0: Instant) -> Outcome {
 }
 
 fn cmd_deadends(vault: &Path, t0: Instant) -> Outcome {
-    let mut files = Vec::new();
-    if !crate::walk_checked(vault, &mut files, false, true) {
+    let Some((files, disk)) = walk_and_stat(vault) else {
         return Outcome::Fallback; // incomplete walk: python warns (read) or refuses (write)
-    }
+    };
     let mut rels: Vec<String> = files.iter().map(|p| rel_string(p, vault)).collect();
     rels.sort();
 
-    let cachemap = crate::cache::links_map(vault);
+    let cachemap = crate::cache::links_map_with_disk(vault, &disk);
     let mut buf = String::new();
-    let mut entries: Vec<String> = Vec::new();
-    for rp in &rels {
-        let empty = if let Some(cm) = &cachemap {
+    let entries: Vec<String> = if let Some(cm) = &cachemap {
+        let mut out = Vec::new();
+        for rp in &rels {
             match cm.get(rp) {
-                Some(fl) => fl.links.is_empty(), // deadends counts lossy-lexed links
+                Some(fl) => {
+                    if fl.links.is_empty() {
+                        out.push(rp.clone());
+                    }
+                }
                 None => return Outcome::Fallback, // cache/walk disagree: refuse to guess
             }
-        } else {
-            let bytes = match fs::read(vault.join(rp)) {
-                Ok(b) => b,
-                Err(_) => return Outcome::Fallback,
-            };
-            active_links(&String::from_utf8_lossy(&bytes)).is_empty()
-        };
-        if empty {
-            entries.push(rp.clone());
         }
-    }
+        out
+    } else if rels.is_empty() {
+        Vec::new()
+    } else {
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(rels.len())
+            .max(1);
+        let chunk = rels.len().div_ceil(nthreads).max(1);
+        let parts: Option<Vec<Vec<String>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for part in rels.chunks(chunk) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    for rp in part {
+                        let bytes = fs::read(vault.join(rp)).ok()?;
+                        if active_links(&String::from_utf8_lossy(&bytes)).is_empty() {
+                            local.push(rp.clone());
+                        }
+                    }
+                    Some(local)
+                }));
+            }
+            let mut all = Vec::with_capacity(nthreads);
+            for h in handles {
+                all.push(h.join().ok()??);
+            }
+            Some(all)
+        });
+        let Some(parts) = parts else {
+            return Outcome::Fallback;
+        };
+        parts.into_iter().flatten().collect()
+    };
     readpath::push_limited(&mut buf, &entries, entries.len(), "deadends");
     let bytes = readpath::emit(&buf);
     readpath::log_metrics("deadends", t0, bytes, 0, None);

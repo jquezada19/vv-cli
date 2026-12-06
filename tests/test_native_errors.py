@@ -368,8 +368,8 @@ native_, want_ = r_served[(False, "resolve", "bb")]
 check("R3 a not-found with three names containing the miss is answered natively",
       native_ and want_[2] == b"not-found: no note matches 'bb'\ndid you mean: bb1 | bb2 | bb3\n", want_)
 native_, want_ = r_served[(False, "resolve", "aa")]
-check("R3b with two, python ranks the rest by similarity and the call is handed off",
-      not native_ and want_[2].startswith(b"not-found: no note matches 'aa'\ndid you mean: aa1 | aa2"), want_)
+check("R3b with two, native difflib ranks the rest by similarity without python",
+      native_ and want_[2].startswith(b"not-found: no note matches 'aa'\ndid you mean: aa1 | aa2"), want_)
 for ref_, sugg_ in (("gamm", b"gamma1 | gamma22 | gamma333"), ("Nope/gamm", b"gamma1 | gamma22 | gamma333"),
                     ("zq", "zq\u00e9\u00e9 | zqxyz | zqxyzw".encode()), ("ctq", b"ctq\\x01a | ctq\\x01b | ctq\\x01c")):
     native_, want_ = r_served[(False, "resolve", ref_)]
@@ -591,7 +591,7 @@ if os.name == "posix":
     check("U5 a binary that python called never hands the call back",
           got[0] == 1 and got[2].startswith(b"engine: ") and not b.started(), got)
     b = Box()
-    got = b.run(["outline", "Nope"], VV_FROM_PY=me)
+    got = b.run(["outline", "\u00fcber"], VV_FROM_PY=me)
     check("U6 whatever the reason for declining", got[0] == 1 and got[2].startswith(b"engine: ") and not b.started(), got)
     b = Box()
     got = b.run(["search", "zzqq xxyy"], VV_FROM_PY=me)
@@ -599,7 +599,7 @@ if os.name == "posix":
           got[0] == 0 and got[1] == b"(0 of 0 matches)\n" and not b.started(), got)
     for label, value in (("another pid", "1"), ("empty", "")):
         b = Box()
-        got = b.run(["outline", "Nope"], VV_FROM_PY=value)
+        got = b.run(["outline", "\u00fcber"], VV_FROM_PY=value)
         check(f"U8[{label}] a marker that does not name the parent changes nothing",
               got[0] == 42 and b.started(), got)
 

@@ -8,8 +8,7 @@
 // below mirrors the CPython method of the same name, step for step, including
 // the tie-breaking that decides which longest match is found first; the
 // vectors in `tests/difflib/vectors.jsonl` are the proof.
-// The first caller arrives with the `did you mean:` suggestion slice.
-#![allow(dead_code)]
+// Called by readpath::resolve for `did you mean:` suggestions.
 
 use std::collections::HashMap;
 

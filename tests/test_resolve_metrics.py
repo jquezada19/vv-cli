@@ -181,10 +181,16 @@ if HAVE_NATIVE:
 
     # a hand-off: python writes the row, flagged, timed from the native start
     n0 = len(m.rows())
-    rc, out, err = m.run("resolve", "zzqq-no-such-note")  # a miss with no name containing it: python ranks suggestions
+    rc, out, err = m.run("resolve", "\u00fcber-no-such-note")  # non-ASCII name: python matches and ranks
     new = m.rows()[n0:]
     check("M8 a hand-off writes exactly one row, by python, flagged fb",
           len(new) == 1 and new[0].get("engine") == "python" and new[0].get("fb") == 1, new)
+    n0 = len(m.rows())
+    rc, out, err = m.run("resolve", "zzqq-no-such-note")  # ASCII miss: answered natively with difflib
+    new = m.rows()[n0:]
+    check("M8b an ASCII not-found miss writes exactly one native row",
+          len(new) == 1 and new[0].get("engine") == "native"
+          and new[0].get("exit") == 1 and new[0].get("kind") == "not-found" and "fb" not in new[0], new)
     n0 = len(m.rows())
     rc, out, err = m.run("search", "zzqqxxnotaword")
     new = m.rows()[n0:]
