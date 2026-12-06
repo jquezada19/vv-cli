@@ -1,13 +1,10 @@
-// Native read path: outline / read SEC / head / resolve — E2 experiment 2026-08-27.
+// Native read path: outline / read SEC / head / resolve.
 //
-// PARITY STRATEGY: this module implements ONLY the happy path, ported
-// line-for-line from vv_impl.py (parse/fence_mask/fm_bounds/find_sec/sec_text/
-// sha8/read_raw/resolve). On ANYTHING unusual — name miss, ambiguity, section
-// miss, non-UTF-8, path escape, io error — it returns Fallback and main()
-// execs the Python implementation, which stays the authority for the error
-// grammar, did-you-mean suggestions (difflib is not exactly portable), and
-// exit codes. The exceptions are the refusals this entry words itself through
-// err.rs, each byte-identical to python's and pinned in tests/golden/.
+// Ported from vv_impl.py (parse/fence_mask/fm_bounds/find_sec/sec_text/sha8/
+// read_raw/resolve). Refusals ported through Stage 1e (arity, resolve,
+// read_raw, read flags, find_sec, unknown command) are worded natively via
+// err.rs, byte-identical to python and pinned in tests/golden/; unported paths
+// return Fallback and main() execs the Python implementation.
 #![allow(dead_code)]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,7 +164,7 @@ pub fn fence_mask(lines: &[&str], start: usize) -> Vec<bool> {
             Some((mc, mn)) => {
                 masked[i] = true;
                 if let Some((ch, n, info)) = m {
-                    if ch == mc && n >= mn && info.trim().is_empty() {
+                    if ch == mc && n >= mn && info.trim_matches(crate::err::py_space).is_empty() {
                         marker = None;
                     }
                 }
@@ -196,7 +193,7 @@ pub fn heading(l: &str) -> Option<(usize, &str)> {
     let rest = &l[n..];
     let mut ch = rest.chars();
     match ch.next() {
-        Some(c) if c.is_whitespace() && c != '\n' => Some((n, ch.as_str())),
+        Some(c) if crate::err::py_space(c) && c != '\n' => Some((n, ch.as_str())),
         _ => None,
     }
 }
@@ -214,7 +211,7 @@ pub fn parse(text: &str) -> (Vec<&str>, Vec<Sec>) {
             continue;
         }
         if let Some((lvl, t)) = heading(l) {
-            heads.push((i, lvl, t.trim().to_string()));
+            heads.push((i, lvl, t.trim_matches(crate::err::py_space).to_string()));
         }
     }
     let first = heads.first().map_or(lines.len(), |h| h.0);
@@ -306,7 +303,7 @@ pub fn find_sec_opts<'a>(
         }
         let matches: Vec<&Sec> = secs
             .iter()
-            .filter(|s| s.title.trim().to_lowercase() == wl)
+            .filter(|s| s.title.trim_matches(crate::err::py_space).to_lowercase() == wl)
             .collect();
         if !matches.is_empty() {
             return only(matches, "title");
@@ -327,7 +324,12 @@ pub fn find_sec_opts<'a>(
     if !hash_only && n >= PREFIX_MIN {
         let hits: Vec<&Sec> = secs
             .iter()
-            .filter(|s| s.title.trim().to_lowercase().starts_with(&wl))
+            .filter(|s| {
+                s.title
+                    .trim_matches(crate::err::py_space)
+                    .to_lowercase()
+                    .starts_with(&wl)
+            })
             .collect();
         if !hits.is_empty() {
             // a token that ends at a word break outranks one stopping
@@ -337,7 +339,7 @@ pub fn find_sec_opts<'a>(
             let whole: Vec<&Sec> = hits
                 .iter()
                 .copied()
-                .filter(|s| ends_at_break(s.title.trim(), &want))
+                .filter(|s| ends_at_break(s.title.trim_matches(crate::err::py_space), &want))
                 .collect();
             if whole.len() == 1 {
                 return Ok((whole[0], "prefix"));
@@ -359,7 +361,10 @@ pub fn find_sec_or_die<'a>(
     hash_only: bool,
 ) -> Result<(&'a Sec, &'static str), Outcome> {
     match find_sec_opts(lines, secs, sid, hash_only) {
-        Ok(v) => Ok(v),
+        Ok((s, tier)) => {
+            let _ = SEL_KIND.set(tier);
+            Ok((s, tier))
+        }
         Err(SecMiss::Ambiguous { kind, matches }) => {
             let want = sec_hint(sid);
             let ids: Vec<&str> = matches.iter().map(|m| m.id.as_str()).collect();
@@ -505,12 +510,17 @@ pub fn read_raw(vault: &Path, fp: &Path, op: &str) -> Result<String, Outcome> {
     let bytes = match fs::read(fp) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            let reason = match e.raw_os_error() {
+                Some(13) => "Permission denied",      // EACCES
+                Some(1) => "Operation not permitted", // EPERM
+                _ => return Err(Outcome::Fallback),
+            };
+            #[cfg(not(unix))]
+            return Err(Outcome::Fallback);
             return Err(crate::err::die(
                 op,
-                &format!(
-                    "refused: cannot read {} (Permission denied)",
-                    rel_shown(vault, fp)
-                ),
+                &format!("refused: cannot read {} ({})", rel_shown(vault, fp), reason),
                 Some("vv doctor"),
                 1,
             ));
@@ -801,6 +811,16 @@ pub fn realpath_of(p: &Path) -> PathBuf {
 /// `ambiguous:`, `refused:`, and ASCII `not-found:` with `difflib`
 /// suggestions), or `Fallback` for what python still answers.
 pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
+    let fp = resolve_inner(vault, ref_, op)?;
+    if let Ok(md) = fs::metadata(&fp) {
+        if md.len() > 0 {
+            let _ = CF_BYTES.set(md.len());
+        }
+    }
+    Ok(fp)
+}
+
+fn resolve_inner(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
     use crate::err::{die, die_suggest, q};
     let escape = |shown: &str| {
         die(
@@ -1029,11 +1049,12 @@ pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
 
 // ---------- metrics (mirror _log in vv_impl.py) ----------
 /// The row for a refusal the native entry worded itself (mirrors python's
-/// `die` → `_log`): the exit code, the kind, and how the note was addressed when
-/// it had been resolved by then; no `cf_bytes` or `sel`, which python records
-/// on success only. Timed from process start.
+/// `die` → `_log`): the exit code, the kind, and any note metadata (`ref`,
+/// `sel`, `cf_bytes`) already recorded before the refusal. Timed from process
+/// start.
 pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
-    if std::env::var_os("VV_JOURNAL_ROOT").is_some() || std::env::var_os("VV_NO_METRICS").is_some()
+    if std::env::var_os("VV_JOURNAL_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VV_NO_METRICS").is_some_and(|v| !v.is_empty())
     {
         return;
     }
@@ -1066,9 +1087,22 @@ pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
     {
         tail.push_str(&format!(", \"kind\": \"{}\"", k));
     }
+    if let Some(s) = SEL_KIND.get() {
+        tail.push_str(&format!(", \"sel\": \"{}\"", s));
+    }
+    if let Some(cf) = CF_BYTES.get().copied().filter(|&n| n > 0) {
+        tail.push_str(&format!(", \"cf_bytes\": {}", cf));
+    }
     let rec = format!(
-        "{{\"ts\": \"{}\", \"op\": \"{}\", \"ms\": {}, \"out_bytes\": {}, \"exit\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}}}\n",
-        ts, op, ms, out_bytes, code, env!("CARGO_PKG_VERSION"), tail);
+        "{{\"ts\": \"{}\", \"op\": {}, \"ms\": {}, \"out_bytes\": {}, \"exit\": {}, \"engine\": \"native\", \"ver\": \"{}\"{}}}\n",
+        ts,
+        crate::err::json_str(op),
+        ms,
+        out_bytes,
+        code,
+        env!("CARGO_PKG_VERSION"),
+        tail
+    );
     use std::io::Write;
     let path = PathBuf::from(home).join(".claude/metrics/vv.jsonl");
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -1077,7 +1111,8 @@ pub fn log_error(op: &str, kind: Option<&str>, code: i32, out_bytes: usize) {
 }
 
 pub fn log_metrics(op: &str, t0: std::time::Instant, out_bytes: usize, cf: u64, sel: Option<&str>) {
-    if std::env::var_os("VV_JOURNAL_ROOT").is_some() || std::env::var_os("VV_NO_METRICS").is_some()
+    if std::env::var_os("VV_JOURNAL_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VV_NO_METRICS").is_some_and(|v| !v.is_empty())
     {
         return;
     }
@@ -1163,6 +1198,12 @@ pub static GLOBAL_FLAG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// How the NOTE operand was addressed, for the metrics row: "path" (a typed
 /// vault-relative path), "name" (a unique basename) or "id" (the id rule).
 pub static REF_KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Size in bytes of the resolved note, matching python's `_cf_bytes`.
+pub static CF_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Section selector tier ("id"|"preamble"|"title"|"sha8"|"prefix"), matching python's `_sel`.
+pub static SEL_KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// Entry lines + count trailer for an enumerator. The K-of-M trailer appears
 /// ONLY when --limit actually truncated — `total` may exceed entries.len()

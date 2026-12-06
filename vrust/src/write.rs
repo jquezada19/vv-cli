@@ -80,11 +80,6 @@ fn file_sig(fp: &Path) -> Option<Sig> {
     Some((ns, md.len()))
 }
 
-fn read_raw(fp: &Path) -> Option<String> {
-    let bytes = fs::read(fp).ok()?;
-    String::from_utf8(bytes).ok() // strict UTF-8; anything else -> caller Fallback (python exit 5)
-}
-
 fn elem_cr(lines: &[&str], i: usize) -> bool {
     // the final element is unterminated by construction, so it never counts
     i + 1 < lines.len() && lines[i].ends_with('\r')
@@ -508,19 +503,6 @@ fn rel_of(vault: &Path, fp: &Path) -> String {
 
 // ---------- commands ----------
 
-/// The KEY shapes the native `set` serves: ASCII `[A-Za-z0-9_.-]`, not
-/// starting with `-`. A strict subset of python's `_fm_key_ok` (every key in
-/// the author's vault fits it); anything else — a malformed key python refuses
-/// with a usage error, or a non-ASCII key it writes — falls back, so python is
-/// the one authority on what a valid key is. `set T description="a b" x` once
-/// wrote `description=a b: x` here with exit 0.
-fn native_key(k: &str) -> bool {
-    !k.is_empty()
-        && !k.starts_with('-')
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
-}
-
 fn cmd_set(vault: &Path, args: &[String]) -> Outcome {
     if args.len() != 3 {
         return Outcome::Fallback;
@@ -874,7 +856,7 @@ fn cmd_patch(vault: &Path, args: &[String]) -> Outcome {
     let cur = crate::readpath::sec_text(&lines, s);
     let got_sha = crate::readpath::sha8(&cur);
     if got_sha != *expect {
-        // Mirrors src/vv_impl.py:956-957 verbatim (raw stderr write, out_bytes=0, exit 3).
+        // Mirrors cmd_patch in src/vv_impl.py verbatim (raw stderr write, out_bytes=0, exit 3).
         eprintln!(
             "stale: {} is {}, expected {} — re-outline",
             sid, got_sha, expect

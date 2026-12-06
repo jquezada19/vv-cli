@@ -702,11 +702,6 @@ if os.name == "posix":
 
 # ---- D: stage 1d refusals (dirty, utf8, unreadable, find_sec, patch, set/unset, read, show) ----
 # D1: dirty gate (exit 4), dotfile filtering, lexicographic order, empty VV_JOURNAL_ROOT
-b = Box()
-jroot = os.path.join(b.base, "journals")
-vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
-jdir = os.path.join(jroot, vkey)
-os.makedirs(os.path.join(jdir, ".dot-ignored"))
 for argv in (["set", "Area/Solo.md", "status", "done"], ["unset", "Area/Solo.md", "status"],
              ["append", "Area/Solo.md", "x"], ["appendsec", "Hub.md", "H2", "x"],
              ["patch", "Hub.md", "H2", "00000000"]):
@@ -747,6 +742,22 @@ os.makedirs(os.path.join(b.home, ".cache", "vv", "journals", vkey, "home-j"))
 got = b.run(["set", "Area/Solo.md", "status", "done"], VV_JOURNAL_ROOT="")
 check("D1d empty VV_JOURNAL_ROOT uses HOME cache dir like python",
       not b.started() and got[0] == 4 and b"home-j" in got[2], got)
+
+# glob metacharacters in VV_JOURNAL_ROOT: native gate, python gate, and doctor agree
+b = Box()
+jroot_glob = os.path.join(b.base, "journals[old]")
+vkey = hashlib.sha256(os.path.realpath(b.vault).encode()).hexdigest()[:12]
+os.makedirs(os.path.join(jroot_glob, vkey, "glob-j"))
+got = b.run(["set", "Area/Solo.md", "status", "done"], VV_JOURNAL_ROOT=jroot_glob)
+want_r = subprocess.run([sys.executable, VV, "set", "Area/Solo.md", "status", "done"], capture_output=True,
+                        env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot_glob),
+                        timeout=120, cwd=b.base)
+doc_r = subprocess.run([sys.executable, VV, "doctor"], capture_output=True,
+                       env=dict(b.env, VV_ENGINE="python", VV_NO_METRICS="1", VV_JOURNAL_ROOT=jroot_glob),
+                       timeout=120, cwd=b.base)
+check("D1e VV_JOURNAL_ROOT with glob metacharacters blocks both engines and is visible to doctor",
+      not b.started() and got == (want_r.returncode, want_r.stdout, want_r.stderr) and got[0] == 4
+      and b"glob-j" in got[2] and doc_r.returncode == 4 and b"glob-j" in doc_r.stdout, (got, doc_r.returncode, doc_r.stdout))
 
 # D2: utf8 exit 5 across every CPython UTF-8 error class
 UTF8_CASES = [
@@ -831,14 +842,52 @@ want = oracle(b, ["set", "SecEdge.md", "block", "new"])
 got = b.run(["set", "SecEdge.md", "block", "new"])
 check("D3d block scalar with trailing U+001C is refused natively",
       not b.started() and got == want and got[0] == 1 and b"multi-line/block" in got[2], (got, want))
-# patch stale exit 3 metrics row: out_bytes == 0, exit == 3, kind == "stale"
-b = Box(metrics=True)
-got = b.run(["patch", "Hub.md", "H2", "00000000"], stdin=b"x\n")
-rows = b.rows()
-check("D3e patch stale logs exit=3, kind='stale', out_bytes=0, engine='native'",
-      not b.started() and got[0] == 3 and len(rows) == 1
-      and (rows[0].get("op"), rows[0].get("exit"), rows[0].get("kind"), rows[0].get("out_bytes"), rows[0].get("engine"))
-      == ("patch", 3, "stale", 0, "native"), (got, rows))
+
+# colon-bearing key with block scalar (`foo:bar: |`): both engines refuse unset, note untouched
+b_col = Box()
+col_body = "---\nfoo:bar: |\n  line1\n  line2\n---\n# C\n"
+with open(os.path.join(b_col.vault, "Col.md"), "w") as f_:
+    f_.write(col_body)
+want = oracle(b_col, ["unset", "Col.md", "foo:bar"])
+got = b_col.run(["unset", "Col.md", "foo:bar"])
+check("D3f unset on colon-bearing block scalar refused identically by both engines",
+      not b_col.started() and got == want and got[0] == 1 and b"multi-line/block" in got[2]
+      and open(os.path.join(b_col.vault, "Col.md")).read() == col_body, (got, want))
+
+# U+001C whitespace in heading delimiter & title trimming matches python (no wrong-section write)
+b_ws = Box()
+ws_body = "#\x1cAlpha\n\nbody\n\n## Title\n\none\n\n## Title\x1c\n\ntwo\n"
+with open(os.path.join(b_ws.vault, "Ws.md"), "w") as f_:
+    f_.write(ws_body)
+want = oracle(b_ws, ["read", "Ws.md", "Alpha"])
+got = b_ws.run(["read", "Ws.md", "Alpha"])
+check("D3g heading separated by U+001C matches python natively",
+      not b_ws.started() and got == want and got[0] == 0, (got, want))
+want = oracle(b_ws, ["appendsec", "Ws.md", "Title\x1c", "- x"])
+got = b_ws.run(["appendsec", "Ws.md", "Title\x1c", "- x"])
+check("D3h Title vs Title+U+001C is ambiguous in both engines (never writes wrong section)",
+      not b_ws.started() and got == want and got[0] == 1 and b"ambiguous:" in got[2]
+      and open(os.path.join(b_ws.vault, "Ws.md")).read() == ws_body, (got, want))
+
+# patch stale / H0 / utf8 / section-miss metrics row parity with python (cf_bytes + sel preserved)
+def metrics_norm(row):
+    return {k: v for k, v in row.items() if k not in ("ts", "ms", "engine", "fb")}
+
+for label, argv, stdin_b in (
+    ("patch-stale", ["patch", "Hub.md", "H2", "00000000"], b"x\n"),
+    ("patch-h0", ["patch", "Hub.md", "H0", "69e4e87e"], b"x\n"),
+    ("read-sec-miss", ["read", "Hub.md", "Nope"], b""),
+    ("unset-no-key", ["unset", "Area/Solo.md", "nope"], b""),
+):
+    bn, bp = Box(metrics=True), Box(metrics=True)
+    got = bn.run(argv, stdin=stdin_b)
+    py_env = dict(bp.env, VV_ENGINE="python")
+    py_env.pop("VV_NO_METRICS", None)
+    subprocess.run([sys.executable, VV] + argv, input=stdin_b, capture_output=True, env=py_env, timeout=120, cwd=bp.base)
+    rn, rp = (bn.rows() or [{}])[-1], (bp.rows() or [{}])[-1]
+    check(f"D3e[{label}] refusal metrics row matches python (cf_bytes, sel, out_bytes, kind, exit)",
+          not bn.started() and metrics_norm(rn) == metrics_norm(rp) and rn.get("engine") == "native",
+          (rn, rp))
 
 # ---- E: stage 1e unknown command with difflib / alias suggestions ----
 for label, argv in (("difflib typo", ["outlne"]), ("substring", ["outlin"]),
@@ -865,6 +914,18 @@ rows = b.rows()
 check("E4 unknown command logs usage error row natively",
       len(rows) == 1 and (rows[0].get("op"), rows[0].get("exit"), rows[0].get("kind"), rows[0].get("engine"))
       == ("outlne", 1, "usage", "native"), rows)
+# E5: quotes, backslashes, newlines, control chars in unknown op stay valid JSON and round-trip
+for label, bad_op in (("quotes", 'read "My Note" H1'), ("backslash", r"bad\cmd"),
+                      ("newline", "bad\ncmd"), ("control", "bad\x01cmd")):
+    b = Box(metrics=True)
+    b.run([bad_op])
+    try:
+        rows = b.rows()
+        ok_json = len(rows) == 1 and rows[0].get("op") == bad_op
+    except json.JSONDecodeError as ex:
+        rows, ok_json = repr(ex), False
+    check(f"E5[{label}] unknown command op is valid JSON and round-trips in metrics",
+          not b.started() and ok_json, rows)
 
 print(f"\n{len(fails)} failures" if fails else "\nALL PASS (native errors)")
 sys.exit(1 if fails else 0)

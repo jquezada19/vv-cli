@@ -262,7 +262,7 @@ MUTATIONS = [
     ('patch-stale-logs-nonzero-bytes', 'vrust/src/write.rs',
      'crate::readpath::log_error("patch", Some("stale"), 3, 0);',
      'crate::readpath::log_error("patch", Some("stale"), 3, 1);',
-     "tests/test_native_errors.py", 'D3e'),
+     "tests/test_native_errors.py", 'D3e[patch-stale]'),
     ('utf8-surrogate-wrong-reason', 'vrust/src/err.rs',
      'let max2 = if b0 == 0xED { 0x9F } else { 0xBF };',
      'let max2 = 0xBF;',
@@ -275,6 +275,18 @@ MUTATIONS = [
      '            if readpath::GLOBAL_FLAG.get().is_none() {\n                if let Some(readpath::Outcome::Done(code)) = err::unknown_cmd(cmd) {',
      '            if true {\n                if let Some(readpath::Outcome::Done(code)) = err::unknown_cmd(cmd) {',
      "tests/test_native_errors.py", 'E3'),
+    ('log-error-unescaped-op', 'vrust/src/readpath.rs',
+     '        crate::err::json_str(op),',
+     '        format!("\\"{}\\"", op),',
+     "tests/test_native_errors.py", 'E5[quotes]'),
+    ('heading-ignores-u001c', 'vrust/src/readpath.rs',
+     '        Some(c) if crate::err::py_space(c) && c != \'\\n\' => Some((n, ch.as_str())),',
+     '        Some(c) if c.is_whitespace() && c != \'\\n\' => Some((n, ch.as_str())),',
+     "tests/test_native_errors.py", 'D3g'),
+    ('post-resolve-drops-cf-bytes', 'vrust/src/readpath.rs',
+     '    if let Some(cf) = CF_BYTES.get().copied().filter(|&n| n > 0) {',
+     '    if let Some(cf) = None::<u64> {',
+     "tests/test_native_errors.py", 'D3e[patch-stale]'),
 ]
 
 

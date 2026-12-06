@@ -41,7 +41,7 @@ Three instruments measure the port from two engines to one:
   0 divergent. Both directions are enforced, and the marking is generated from
   observed behaviour, so porting a case means implementing it, regenerating
   and reviewing the change.
-- **A mutation runner** (`bench/mutate.py`), run separately from the gate: 63
+- **A mutation runner** (`bench/mutate.py`), run separately from the gate: 66
   single-line breakages of the engines' guards, each of which must turn a
   named check red. A guard that can be removed with the suite still green is
   the finding.

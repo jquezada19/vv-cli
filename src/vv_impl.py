@@ -793,7 +793,7 @@ def block_scalar_key(fm_lines, key):
     (a `>`/`|` scalar, or a following more-indented line). set/unset would orphan it."""
     for i, l in enumerate(fm_lines):
         if re.match(rf"^{re.escape(key)}:", l):
-            val = l.split(":", 1)[1].strip()
+            val = l[len(key) + 1:].strip()
             if val in (">", "|", ">-", "|-", ">+", "|+", ""):
                 nxt = fm_lines[i + 1] if i + 1 < len(fm_lines) else ""
                 if nxt[:1] in (" ", "\t") or (val and val[0] in "|>"):
@@ -2628,7 +2628,7 @@ def _vault_journal_root():
 def _pending_journals():
     root = _vault_journal_root()
     import glob
-    return sorted(glob.glob(os.path.join(root, "*"))) if os.path.isdir(root) else []
+    return sorted(glob.glob(os.path.join(glob.escape(root), "*"))) if os.path.isdir(root) else []
 
 def _dirty_gate():
     """A pending journal means an earlier apply did not finish — no write command
