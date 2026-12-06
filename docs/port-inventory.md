@@ -7,11 +7,11 @@ Rust std call, and the functions that use it grouped by the port stage that owns
 *partly native today* have a native counterpart for their success path; the refusals and unusual inputs they hand off are
 still python's and are ported in stage 1.
 
-## re — 24 call sites
+## re — 25 call sites
 
 No regex crate: each pattern becomes a hand-written matcher. `\w` and `\s` are Unicode-aware in python; `(?<!…)` lookbehind and lazy `.*?` need explicit code.
 
-- **partly native today:** `fence_mask`, `parse`, `split_fm_full`, `fm_props`, `_fm_parts`, `block_scalar_key`, `yaml_scalar`, `cmd_set`, `cmd_unset`, `cmd_tags`, `_parse_search_args`, `masked_lines`
+- **partly native today:** `fence_mask`, `parse`, `split_fm_full`, `fm_props` ×2, `_fm_parts`, `block_scalar_key`, `yaml_scalar`, `cmd_set`, `cmd_unset`, `cmd_tags`, `_parse_search_args`, `masked_lines`
 - **1 errors and writes:** `cmd_new`, `cmd_daily_append`
 - **2 output modes and reads:** `_phrase_hint`
 - **3 relocation and journal:** `_relocate_tail`
@@ -107,15 +107,15 @@ Normalisation (NFC) needs tables Rust std does not ship.
 
 - **3 relocation and journal:** `_ondisk`
 
-## str.lower() — 48 call sites
+## str.lower() — 52 call sites
 
 Whole-string lowercasing with the final-sigma rule, as `str::to_lowercase` on a whole string; per-character lowercasing differs. Table versions can differ between a python and a Rust release.
 
 - **partly native today:** `resolve`, `_name_hits`, `find_sec`, `_match_sec` ×4, `_ends_at_break` ×2, `bare_resolves`, `link_matches`, `cmd_backlinks` ×2, `cmd_orphans` ×5, `_parse_search_args`, `_search_hits` ×3, `scan_links` ×2
 - **1 errors and writes:** `suggest_names` ×2
-- **2 output modes and reads:** `cmd_unresolved` ×3
+- **2 output modes and reads:** `cmd_unresolved` ×4
 - **3 relocation and journal:** `basename_index`, `occurrences` ×3, `_rewrite_links` ×3, `_relocate_tail`, `_do_relocate` ×5
-- **4 lint, index, doctor:** `cmd_lint` ×4
+- **4 lint, index, doctor:** `cmd_lint` ×7
 - **module level:** `<module>` ×2
 
 ## str.casefold() — 1 call site
@@ -191,7 +191,7 @@ SHA-256; the native engine has its own implementation, pinned against known dige
 - **2 output modes and reads:** `cmd_templates`
 - **4 lint, index, doctor:** `_lint_report`
 
-## Regular expressions — 20 distinct literals
+## Regular expressions — 21 distinct literals
 
 Every pattern the python engine compiles from a literal. Patterns built from a caller's text
 (`re.escape(key)`) are anchored prefix tests. One per line, then the functions that use it.
@@ -204,6 +204,7 @@ r"^(#{1,6})\s+(.*)$"    <- parse
 r"[0-9a-fA-F]{8}"    <- <module>, _relocate_tail
 r"^---\r?\n(.*?)\r?\n---(\r?\n)?"    <- split_fm_full
 r"^(\w[\w-]*):\s*(.*)$"    <- fm_props
+r"^[ \t]+-[ \t]+(.*)$"    <- fm_props
 r"---(\r?\n)---(\r?\n|\Z)"    <- _fm_parts
 rf"^{re.escape(key)}:"    <- block_scalar_key, cmd_set, cmd_unset
 r"^[-?:](\s|$)"    <- yaml_scalar

@@ -43,17 +43,16 @@ call carries no global flag:
 - a reference that leaves the vault (`escape:`), that names several notes
   (`ambiguous:`), or that a write cannot prove unique because a directory
   could not be listed (`refused:`);
-- a miss when three or more distinct note names contain the last part of the
-  missed one (`not-found:` with a `did you mean:` line).
+- an ASCII miss (`not-found:`, with a `did you mean:` line ranked by substring
+  match and native `difflib` similarity when candidates exist).
 
-Still Python's, by hand-off: every other command; a miss that needs
-similarity-ranked suggestions; section errors; `--jsonl`; `<command> --help`;
-any `--limit` or `--vault` that is not in its plainest form; a note lookup by
-name over a directory that cannot be listed (it answers with a warning); and a
-bare note name outside ASCII. Native `search` is not in that list: it answers
-from the directories it could read. That last one exists because names are matched lowercased
-and the two engines' Unicode tables are different editions; exact paths
-compare nothing and stay native.
+Still Python's, by hand-off: every other command; section errors; `--jsonl`;
+`<command> --help`; any `--limit` or `--vault` that is not in its plainest
+form; a note lookup by name over a directory that cannot be listed (it answers
+with a warning); and a bare note name outside ASCII. Native `search` is not in
+that list: it answers from the directories it could read. That last one exists
+because names are matched lowercased and the two engines' Unicode tables are
+different editions; exact paths compare nothing and stay native.
 
 The direction of travel is a single native engine with Python kept as the
 test oracle. Golden vectors classify each covered case as a native match, a

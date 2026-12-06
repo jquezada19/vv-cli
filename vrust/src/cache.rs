@@ -7,6 +7,7 @@
 // (sha256, stored per file) for anything whose mtime ties the commit stamp.
 // Any doubt at all -> None, and the caller uses its parity-proven live scan.
 use crate::readpath::sha256_hex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -71,13 +72,30 @@ fn fnv1a64(b: &[u8]) -> u64 {
     h
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+fn esc(s: &str) -> Cow<'_, str> {
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
-fn unesc(s: &str) -> String {
+
+fn unesc(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -97,7 +115,7 @@ fn unesc(s: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Split off and check the integrity footer; returns the body, or None if the
@@ -105,43 +123,29 @@ fn unesc(s: &str) -> String {
 fn verify(t: &str) -> Option<usize> {
     let end = t.rfind("\nvvidx-end\t")?;
     let body = &t[..end + 1];
-    let f: Vec<&str> = t[end + 1..].trim_end_matches('\n').split('\t').collect();
-    if f.len() != 3 || f[0] != "vvidx-end" {
+    let mut sp = t[end + 1..].trim_end_matches('\n').split('\t');
+    if sp.next() != Some("vvidx-end") {
         return None;
     }
-    if f[1].parse::<usize>().ok()? != body.len() {
+    let len_s = sp.next()?;
+    let hash_s = sp.next()?;
+    if sp.next().is_some() {
         return None;
     }
-    if u64::from_str_radix(f[2], 16).ok()? != fnv1a64(body.as_bytes()) {
+    if len_s.parse::<usize>().ok()? != body.len() {
+        return None;
+    }
+    if u64::from_str_radix(hash_s, 16).ok()? != fnv1a64(body.as_bytes()) {
         return None;
     }
     Some(end + 1) // body is t[..this]; no copy
 }
 
-fn stat_walk(vault: &Path) -> HashMap<String, (u128, u64, u64)> {
-    let mut files = Vec::new();
-    crate::walk_ex(vault, &mut files, false);
-    let mut m = HashMap::new();
-    for p in files {
-        if let Ok(md) = fs::metadata(&p) {
-            use std::os::unix::fs::MetadataExt;
-            let mt = (md.mtime() as u128) * 1_000_000_000 + (md.mtime_nsec() as u128);
-            let rp = p
-                .strip_prefix(vault)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .into_owned();
-            m.insert(rp, (mt, md.len(), md.ino()));
-        }
-    }
-    m
-}
-
 fn lex_file(vault: &Path, rp: &str) -> Option<FileLinks> {
     let bytes = fs::read(vault.join(rp)).ok()?;
     let sha = sha256_hex(&bytes);
-    let utf8_ok = std::str::from_utf8(&bytes).is_ok();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = String::from_utf8_lossy(&bytes);
+    let utf8_ok = matches!(text, Cow::Borrowed(_));
     Some(FileLinks {
         utf8_ok,
         links: crate::graph::active_links(&text),
@@ -149,15 +153,52 @@ fn lex_file(vault: &Path, rp: &str) -> Option<FileLinks> {
     })
 }
 
-/// Fresh link map for the vault, or None (caller live-scans).
-pub fn links_map(vault: &Path) -> Option<HashMap<String, FileLinks>> {
+fn lex_many(vault: &Path, rps: &[&str]) -> Option<Vec<(String, FileLinks)>> {
+    if rps.len() <= 4 {
+        let mut out = Vec::with_capacity(rps.len());
+        for &rp in rps {
+            out.push((rp.to_string(), lex_file(vault, rp)?));
+        }
+        return Some(out);
+    }
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(rps.len())
+        .max(1);
+    let chunk = rps.len().div_ceil(nthreads).max(1);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(nthreads);
+        for part in rps.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(part.len());
+                for &rp in part {
+                    let fl = lex_file(vault, rp)?;
+                    local.push((rp.to_string(), fl));
+                }
+                Some(local)
+            }));
+        }
+        let mut out = Vec::with_capacity(rps.len());
+        for h in handles {
+            let local = h.join().ok()??;
+            out.extend(local);
+        }
+        Some(out)
+    })
+}
+
+/// Fresh link map for the vault using a caller-supplied `(mtime_ns, size, ino)`
+/// map from a single walk, or None (caller live-scans).
+pub fn links_map_with_disk(
+    vault: &Path,
+    disk: &HashMap<String, (u128, u64, u64)>,
+) -> Option<HashMap<String, FileLinks>> {
     let mut __m = std::time::Instant::now();
     let cp = cache_path(vault)?;
-    let disk = stat_walk(vault);
-    prof("stat_walk", __m);
-    __m = std::time::Instant::now();
-    let mut rows: HashMap<String, Row> = HashMap::new();
-    let mut links: HashMap<String, FileLinks> = HashMap::new();
+    let mut rows: HashMap<String, Row> = HashMap::with_capacity(disk.len());
+    let mut links: HashMap<String, FileLinks> = HashMap::with_capacity(disk.len());
     let mut stamp: u128 = 0;
     if let Some((t, blen)) = fs::read_to_string(&cp).ok().and_then(|t| {
         let b = verify(&t)?;
@@ -166,65 +207,141 @@ pub fn links_map(vault: &Path) -> Option<HashMap<String, FileLinks>> {
         prof("cache_read", __m);
         __m = std::time::Instant::now();
         let mut ok = false;
+        let mut cur_rp: Option<String> = None;
+        let mut cur_fl: Option<FileLinks> = None;
         for (i, line) in t[..blen].lines().enumerate() {
-            let f: Vec<&str> = line.split('\t').collect();
+            let mut sp = line.split('\t');
+            let Some(tag) = sp.next() else {
+                return rebuild(vault, &cp, disk);
+            };
             if i == 0 {
-                if f.len() == 3 && f[0] == "vvidx" && f[1] == VERSION {
-                    stamp = f[2].parse().ok()?;
-                    ok = true;
-                    continue;
+                if tag == "vvidx" && sp.next() == Some(VERSION) {
+                    if let (Some(st_s), None) = (sp.next(), sp.next()) {
+                        stamp = st_s.parse().ok()?;
+                        ok = true;
+                        continue;
+                    }
                 }
                 break; // wrong version/corrupt header: rebuild below
             }
-            match f.first() {
-                Some(&"F") if f.len() == 7 => {
+            match tag {
+                "F" => {
+                    let (Some(f1), Some(f2), Some(f3), Some(f4), Some(f5), Some(f6), None) = (
+                        sp.next(),
+                        sp.next(),
+                        sp.next(),
+                        sp.next(),
+                        sp.next(),
+                        sp.next(),
+                        sp.next(),
+                    ) else {
+                        return rebuild(vault, &cp, disk);
+                    };
+                    if let (Some(prev_rp), Some(prev_fl)) = (cur_rp.take(), cur_fl.take()) {
+                        links.entry(prev_rp).or_insert(prev_fl);
+                    }
+                    let rp = unesc(f1).into_owned();
+                    let sha = f5.to_string();
                     rows.insert(
-                        unesc(f[1]),
+                        rp.clone(),
                         Row {
-                            mtime: f[2].parse().ok()?,
-                            size: f[3].parse().ok()?,
-                            ino: f[4].parse().ok()?,
-                            sha: f[5].to_string(),
+                            mtime: f2.parse().ok()?,
+                            size: f3.parse().ok()?,
+                            ino: f4.parse().ok()?,
+                            sha: sha.clone(),
                         },
                     );
-                    links.entry(unesc(f[1])).or_insert(FileLinks {
-                        utf8_ok: f[6] == "1",
-                        links: Vec::new(),
-                        sha: f[5].to_string(),
-                    });
+                    if !links.contains_key(&rp) {
+                        cur_fl = Some(FileLinks {
+                            utf8_ok: f6 == "1",
+                            links: Vec::new(),
+                            sha,
+                        });
+                        cur_rp = Some(rp);
+                    }
                 }
-                Some(&"L") if f.len() == 4 => {
-                    let kind = if f[2] == "w" { 'w' } else { 'm' };
-                    if let Some(fl) = links.get_mut(&unesc(f[1])) {
-                        fl.links.push((kind, unesc(f[3])));
+                "L" => {
+                    let (Some(f1), Some(f2), Some(f3), None) =
+                        (sp.next(), sp.next(), sp.next(), sp.next())
+                    else {
+                        return rebuild(vault, &cp, disk);
+                    };
+                    let kind = if f2 == "w" { 'w' } else { 'm' };
+                    let rp_cow = unesc(f1);
+                    if cur_rp.as_deref() == Some(rp_cow.as_ref()) {
+                        if let Some(fl) = cur_fl.as_mut() {
+                            fl.links.push((kind, unesc(f3).into_owned()));
+                        }
+                    } else if let Some(fl) = links.get_mut(rp_cow.as_ref()) {
+                        fl.links.push((kind, unesc(f3).into_owned()));
                     } // an L row before its F row: corrupt — but harmless to drop
                 }
-                _ => return rebuild(vault, &cp, &disk), // corrupt row: full rebuild
+                _ => return rebuild(vault, &cp, disk), // corrupt row: full rebuild
             }
         }
+        if let (Some(prev_rp), Some(prev_fl)) = (cur_rp.take(), cur_fl.take()) {
+            links.entry(prev_rp).or_insert(prev_fl);
+        }
         if !ok {
-            return rebuild(vault, &cp, &disk);
+            return rebuild(vault, &cp, disk);
         }
     } else {
-        return rebuild(vault, &cp, &disk);
+        return rebuild(vault, &cp, disk);
     }
     prof("tsv_parse", __m);
     __m = std::time::Instant::now();
     // diff: equality on the triple; racily-clean re-hash near the stamp
     let mut changed: Vec<String> = Vec::new();
-    for (rp, st) in &disk {
+    let mut racy: Vec<(&str, &str)> = Vec::new();
+    for (rp, st) in disk {
         match rows.get(rp) {
             None => changed.push(rp.clone()),
             Some(r) => {
                 if (r.mtime, r.size, r.ino) != (st.0, st.1, st.2) {
                     changed.push(rp.clone());
                 } else if st.0 + SLOP_NS >= stamp {
-                    let sha = sha256_hex(&fs::read(vault.join(rp)).ok()?);
-                    if sha != r.sha {
-                        changed.push(rp.clone());
-                    }
+                    racy.push((rp.as_str(), r.sha.as_str()));
                 }
             }
+        }
+    }
+    if !racy.is_empty() {
+        if racy.len() <= 4 {
+            for (rp, expect_sha) in racy {
+                let sha = sha256_hex(&fs::read(vault.join(rp)).ok()?);
+                if sha != expect_sha {
+                    changed.push(rp.to_string());
+                }
+            }
+        } else {
+            let nthreads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(racy.len())
+                .max(1);
+            let chunk = racy.len().div_ceil(nthreads).max(1);
+            let racy_changed: Option<Vec<String>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(nthreads);
+                for part in racy.chunks(chunk) {
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        for &(rp, expect_sha) in part {
+                            let bytes = fs::read(vault.join(rp)).ok()?;
+                            if sha256_hex(&bytes) != expect_sha {
+                                local.push(rp.to_string());
+                            }
+                        }
+                        Some(local)
+                    }));
+                }
+                let mut out = Vec::new();
+                for h in handles {
+                    out.extend(h.join().ok()??);
+                }
+                Some(out)
+            });
+            changed.extend(racy_changed?);
         }
     }
     let gone: Vec<String> = rows
@@ -242,16 +359,16 @@ pub fn links_map(vault: &Path) -> Option<HashMap<String, FileLinks>> {
         links.remove(rp);
         rows.remove(rp);
     }
-    for rp in &changed {
-        let fl = lex_file(vault, rp)?;
-        links.insert(rp.clone(), fl);
+    let changed_refs: Vec<&str> = changed.iter().map(String::as_str).collect();
+    for (rp, fl) in lex_many(vault, &changed_refs)? {
+        links.insert(rp, fl);
     }
     if std::env::var_os("VV_PROF").is_some() {
         eprintln!("PROF\tnchanged\t{}", changed.len());
     }
     prof("lex_changed", __m);
     __m = std::time::Instant::now();
-    write_cache(&cp, &disk, &links, vault)?;
+    write_cache(&cp, disk, &links, vault)?;
     prof("cache_write", __m);
     Some(links)
 }
@@ -261,9 +378,11 @@ fn rebuild(
     cp: &Path,
     disk: &HashMap<String, (u128, u64, u64)>,
 ) -> Option<HashMap<String, FileLinks>> {
-    let mut links = HashMap::new();
-    for rp in disk.keys() {
-        links.insert(rp.clone(), lex_file(vault, rp)?);
+    let rps: Vec<&str> = disk.keys().map(String::as_str).collect();
+    let lexed = lex_many(vault, &rps)?;
+    let mut links = HashMap::with_capacity(lexed.len());
+    for (rp, fl) in lexed {
+        links.insert(rp, fl);
     }
     write_cache(cp, disk, &links, vault)?;
     Some(links)

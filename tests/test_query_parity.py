@@ -32,6 +32,28 @@ FIXTURES = {
     "multibyte-show.md": ("---\nk: v\n---\n" + "# H1\n" + ("é" * 50) + "\n"
                           + "## H2\n" + ("body " * 50) + "\n"),
     "empty-key-val.md": "---\nstatus: \ntags: \n---\n# E\nbody\n",
+    "yaml-block-list.md": (
+        "---\n"
+        "status: active\n"
+        "type: note\n"
+        "tags:\n"
+        "  - block-a\n"
+        "  - \"block/b\"\n"
+        "  # comment inside list\n"
+        "  - block-c\n"
+        "summary: |\n"
+        "  - not-a-list-item\n"
+        "  - second-block-line\n"
+        "desc: >\n"
+        "  - folded-not-a-list\n"
+        "meta:\n"
+        "  nested: val\n"
+        "    - deep-not-a-list\n"
+        "aliases:\n"
+        "  - First Alias\n"
+        "  - Second Alias\n"
+        "---\n# YAML Lists\nbody\n"
+    ),
 }
 
 
@@ -75,13 +97,37 @@ def main():
         cmp(env, ["tags"], fails, n)
         cmp(env, ["tags", "--counts"], fails, n)
 
-        # props: whole vault, folder-scoped, missing key, empty-string values
+        # props: whole vault, folder-scoped, missing key, empty-string values, block lists & block scalars
         cmp(env, ["props", "status"], fails, n)
         cmp(env, ["props", "type"], fails, n)
         cmp(env, ["props", "status", "sub"], fails, n)
         cmp(env, ["props", "tags"], fails, n)
+        cmp(env, ["props", "aliases"], fails, n)
+        cmp(env, ["props", "summary"], fails, n)
+        cmp(env, ["props", "desc"], fails, n)
+        cmp(env, ["props", "meta"], fails, n)
         cmp(env, ["props", "nonexistent-key"], fails, n)
         cmp(env, ["props"], fails, n)  # arity: missing key
+
+        # verify block list items are parsed and block scalars / nested maps are not misread as lists
+        for binpath in (VR, VV):
+            n[0] += 1
+            r_tags = run(binpath, ["tags"], env)
+            out_t = r_tags.stdout.decode()
+            if not all(tok in out_t for tok in ("block-a", "block/b", "block-c")):
+                fails.append(("block-list-tags", binpath, out_t[:200]))
+            n[0] += 1
+            r_aliases = run(binpath, ["props", "aliases"], env)
+            if "1\tFirst Alias, Second Alias" not in r_aliases.stdout.decode():
+                fails.append(("block-list-aliases", binpath, r_aliases.stdout[:200]))
+            n[0] += 1
+            r_sum = run(binpath, ["props", "summary"], env)
+            r_desc = run(binpath, ["props", "desc"], env)
+            r_meta = run(binpath, ["props", "meta"], env)
+            if ("not-a-list-item" in r_sum.stdout.decode()
+                    or "folded-not-a-list" in r_desc.stdout.decode()
+                    or "deep-not-a-list" in r_meta.stdout.decode()):
+                fails.append(("block-scalar-guard", binpath, r_sum.stdout, r_desc.stdout, r_meta.stdout))
 
         # show: defaults, --from, --max-bytes boundaries around a multibyte char
         cmp(env, ["show", "multibyte-show"], fails, n)

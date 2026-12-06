@@ -316,11 +316,13 @@ More: [engines and caches](https://github.com/jquezada19/vv-cli/blob/main/docs/a
 - Sections are ATX headings (`#` to `######`). Setext (underlined) headings are
   not sections.
 - `head` prints frontmatter as it is. Queries (`board`, `props`, `tags`) read
-  simple one-line `key: value` fields: inline lists come back as text, and
-  block scalars, nested maps and multi-line lists are not interpreted. `set`
-  quotes a value YAML would misread, such as `a: b`.
-- `unresolved` and `lint --quick` check wikilinks by target name, not Markdown
-  links, so a path-qualified link to a name that exists elsewhere passes.
+  simple one-line `key: value` fields and multi-line YAML block lists (indented
+  `- item` lines, joined with `, `): inline lists come back as text, and block
+  scalars and nested maps are not interpreted. `set` quotes a value YAML would
+  misread, such as `a: b`.
+- `unresolved` and `lint --quick` check wikilinks (bare targets by basename,
+  path-qualified targets containing `/` by vault-relative path), not Markdown
+  links.
 - Keeping a Rust and a Python implementation risks drift. A behaviour change
   must land in both and pass the cross-engine tests.
 - Commands that walk the vault slow down with the number of files under it,

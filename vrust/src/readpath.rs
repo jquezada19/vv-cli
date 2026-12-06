@@ -29,68 +29,81 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[4 * i],
+            chunk[4 * i + 1],
+            chunk[4 * i + 2],
+            chunk[4 * i + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
     let bitlen = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        sha256_compress(&mut h, chunk);
     }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let mut tail = [0u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        sha256_compress(&mut h, &tail);
+        tail = [0u8; 64];
     }
-    h.iter().map(|x| format!("{:08x}", x)).collect()
+    tail[56..64].copy_from_slice(&bitlen.to_be_bytes());
+    sha256_compress(&mut h, &tail);
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for x in &h {
+        let _ = write!(out, "{:08x}", x);
+    }
+    out
 }
 
 pub fn sha8(t: &str) -> String {
@@ -514,6 +527,7 @@ const WRITE_OPS: [&str; 10] = [
 /// (a name that is not UTF-8, an entry whose type could not be read).
 struct Notes {
     files: Vec<PathBuf>,
+    is_reg: Vec<bool>,
     unreadable: Vec<String>,
     odd: bool,
 }
@@ -548,7 +562,10 @@ fn walk_notes(vault: &Path, dir: &Path, w: &mut Notes) {
                     subdirs.push(e.path());
                 }
             }
-            Ok(_) if name.ends_with(".md") => w.files.push(e.path()),
+            Ok(t) if name.ends_with(".md") => {
+                w.files.push(e.path());
+                w.is_reg.push(t.is_file());
+            }
             Ok(_) => {}
             Err(_) => w.odd = true,
         }
@@ -656,6 +673,7 @@ pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
     }
     let mut w = Notes {
         files: Vec::new(),
+        is_reg: Vec::new(),
         unreadable: Vec::new(),
         odd: false,
     };
@@ -782,9 +800,8 @@ pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
     if partial {
         return Err(cannot_prove(format!("'{}' is absent", ref_)));
     }
-    // Suggestions: names containing the missed one, shortest first. When
-    // fewer than three contain it python fills the list by similarity, which
-    // this engine does not rank yet.
+    // Suggestions: names containing the missed one, shortest first, then
+    // similarity-ranked matches via native difflib (mirroring suggest_names).
     let base = want.rsplit('/').next().unwrap_or("");
     let mut names: Vec<(usize, String, &PathBuf)> = w
         .files
@@ -812,7 +829,35 @@ pub fn resolve(vault: &Path, ref_: &str, op: &str) -> Result<PathBuf, Outcome> {
             }
         }
     }
-    Err(Outcome::Fallback)
+    let mut stems: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (p, &is_reg) in w.files.iter().zip(w.is_reg.iter()) {
+        if is_reg || p.is_file() {
+            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                stems.insert(&n[..n.len() - 3]);
+            }
+        }
+    }
+    let mut lower: std::collections::HashMap<String, &str> =
+        std::collections::HashMap::with_capacity(stems.len());
+    for nm in stems {
+        lower.insert(nm.to_lowercase(), nm);
+    }
+    let close = crate::difflib::get_close_matches(base, lower.keys().map(String::as_str), 3, 0.6);
+    for c in close {
+        let orig = lower[c];
+        if !sugg.iter().any(|s| s == orig) {
+            sugg.push(orig.to_string());
+            if sugg.len() >= 3 {
+                break;
+            }
+        }
+    }
+    let msg = format!("not-found: no note matches '{}'", ref_);
+    if sugg.is_empty() {
+        Err(die(op, &msg, None, 1))
+    } else {
+        Err(die_suggest(op, &msg, &sugg.join(" | "), 1))
+    }
 }
 
 // ---------- metrics (mirror _log in vv_impl.py) ----------

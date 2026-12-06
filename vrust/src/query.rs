@@ -30,15 +30,36 @@ pub fn run(cmd: &str, args: &[String], vault: &Path) -> Outcome {
 // ---------- frontmatter-only scan (early-stop at the closing '---') ----------
 
 /// Parse one `^(\w[\w-]*):\s*(.*)$` frontmatter line (fm_props in vv_impl.py).
-/// \w is treated as unicode-alphanumeric-or-underscore for the KEY only — real
-/// frontmatter keys are ASCII identifiers in this vault, so this is a safe
-/// approximation, never the parity-risky half of the port (that is the value,
-/// handled by the non-ASCII Fallback in cmd_tags below).
-fn parse_fm_line(line: &str) -> Option<(String, String)> {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
+/// Returns `(key, stripped_value, raw_is_empty)` where `raw_is_empty` is true
+/// when nothing but whitespace follows the colon (eligible for a multi-line
+/// YAML block list, distinct from `""` or block scalar indicators `|` / `>`).
+fn parse_fm_line(line: &str) -> Option<(String, String, bool)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
         return None;
     }
+    if bytes[0].is_ascii() {
+        if !(bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_') {
+            return None;
+        }
+        let mut i = 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            let key = line[..i].to_string();
+            let rest = line[i + 1..].trim_start();
+            let raw_empty = rest.trim().is_empty();
+            let value = rest.trim_matches('"').to_string();
+            return Some((key, value, raw_empty));
+        }
+        if i >= bytes.len() || bytes[i].is_ascii() {
+            return None;
+        }
+    }
+    let chars: Vec<char> = line.chars().collect();
     if !(chars[0].is_alphanumeric() || chars[0] == '_') {
         return None;
     }
@@ -50,9 +71,34 @@ fn parse_fm_line(line: &str) -> Option<(String, String)> {
         return None;
     }
     let key: String = chars[..i].iter().collect();
-    let rest: String = chars[i + 1..].iter().collect();
-    let value = rest.trim_start().trim_matches('"').to_string();
-    Some((key, value))
+    let rest_str: String = chars[i + 1..].iter().collect();
+    let rest = rest_str.trim_start();
+    let raw_empty = rest.trim().is_empty();
+    let value = rest.trim_matches('"').to_string();
+    Some((key, value, raw_empty))
+}
+
+/// Parse an indented YAML block-list item `^[ \t]+-[ \t]+(.*)$`, returning the
+/// trimmed, double-quote-stripped item if non-empty.
+fn parse_fm_list_item(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i == 0 || i >= b.len() || b[i] != b'-' {
+        return None;
+    }
+    i += 1;
+    let after_dash = i;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i == after_dash {
+        return None;
+    }
+    let item = line[i..].trim().trim_matches('"');
+    (!item.is_empty()).then_some(item)
 }
 
 /// Read only the frontmatter block of `path` (BOM tolerant), stopping at the
@@ -64,21 +110,23 @@ fn parse_fm_line(line: &str) -> Option<(String, String)> {
 /// final report's risk list).
 fn read_fm_props(path: &Path) -> Result<HashMap<String, String>, ()> {
     let f = File::open(path).map_err(|_| ())?;
-    let mut reader = BufReader::new(f);
-    let mut first = String::new();
-    let n = reader.read_line(&mut first).map_err(|_| ())?;
+    let mut reader = BufReader::with_capacity(1024, f);
+    let mut line = String::with_capacity(128);
+    let n = reader.read_line(&mut line).map_err(|_| ())?;
     if n == 0 {
         return Ok(HashMap::new()); // empty file: no frontmatter
     }
-    let first_trim = first.trim_end_matches(['\n', '\r']);
+    let first_trim = line.trim_end_matches(['\n', '\r']);
     let first_trim = first_trim.strip_prefix('\u{feff}').unwrap_or(first_trim);
     if first_trim != "---" {
         return Ok(HashMap::new()); // no frontmatter opener
     }
     let mut props = HashMap::new();
     let mut terminated = false;
+    let mut list_key: Option<String> = None;
+    let mut list_items: Vec<String> = Vec::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         let n = reader.read_line(&mut line).map_err(|_| ())?;
         if n == 0 {
             break; // EOF without a closing '---': unterminated -> fm=None
@@ -88,11 +136,36 @@ fn read_fm_props(path: &Path) -> Result<HashMap<String, String>, ()> {
             terminated = true;
             break;
         }
-        if let Some((k, v)) = parse_fm_line(lt) {
+        if let Some((k, v, raw_empty)) = parse_fm_line(lt) {
+            if let Some(prev) = list_key.take() {
+                if !list_items.is_empty() {
+                    props.insert(prev, list_items.join(", "));
+                }
+                list_items.clear();
+            }
+            if raw_empty {
+                list_key = Some(k.clone());
+            }
             props.insert(k, v);
+        } else if list_key.is_some() {
+            if let Some(item) = parse_fm_list_item(lt) {
+                list_items.push(item.to_string());
+            } else if lt.trim().is_empty() || lt.trim_start().starts_with('#') {
+                continue;
+            } else if let Some(prev) = list_key.take() {
+                if !list_items.is_empty() {
+                    props.insert(prev, list_items.join(", "));
+                }
+                list_items.clear();
+            }
         }
     }
     if terminated {
+        if let Some(prev) = list_key {
+            if !list_items.is_empty() {
+                props.insert(prev, list_items.join(", "));
+            }
+        }
         Ok(props)
     } else {
         Ok(HashMap::new()) // unterminated frontmatter -> whole file is body, no props

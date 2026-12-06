@@ -27,36 +27,61 @@ def check(name, cond, detail=""):
 tv = tempfile.mkdtemp(prefix="vv-p5a-")
 try:
     os.makedirs(os.path.join(tv, "Templates"))
+    os.makedirs(os.path.join(tv, "Folder"))
     open(os.path.join(tv, "Templates/todo.md"), "w").write("---\ntype: todo\n---\n")
     open(os.path.join(tv, "Templates/todo-weekly.md"), "w").write("---\ntype: todo\n---\nweekly\n")
     open(os.path.join(tv, "Good.md"), "w").write("# G\nok\n")
-    open(os.path.join(tv, "Src.md"), "w").write("# S\n[[Good]] then [[Missing One]]\nand [[Sub/Missing Two]]\nand [[todo]]\n")
+    open(os.path.join(tv, "Folder/Nested.md"), "w").write("# N\nok\n")
+    open(os.path.join(tv, "Src.md"), "w").write(
+        "# S\n[[Good]] then [[Missing One]]\nand [[Sub/Missing Two]]\nand [[todo]]\n"
+        "and [[Folder/Nested]] and [[Templates/todo]]\n"
+        "and [[Wrong/Good]] and [[Wrong/todo]]\n"
+    )
     open(os.path.join(tv, "FM.md"), "w", newline="").write("---\ntype: x\n---\nbody line\n")
     open(os.path.join(tv, "NoFM.md"), "w", newline="").write("just body\n")
     open(os.path.join(tv, "Crlf.md"), "wb").write(b"---\r\ntype: x\r\n---\r\nbody\r\n")
     env = dict(os.environ, VV_NO_METRICS="1", VV_VAULT=tv,
                VV_INDEX_ROOT=_idx_root())   # both engines' caches stay out of ~/.cache
 
-    def run(cmd, *args, stdin=None):
-        return subprocess.run(cmd + list(args), capture_output=True, text=True, env=env, input=stdin)
+    def run(cmd, *args, stdin=None, extra_env=None):
+        e = dict(env, **(extra_env or {}))
+        return subprocess.run(cmd + list(args), capture_output=True, text=True, env=e, input=stdin)
 
     for label, entry in (("python", [sys.executable, VV]), ("native", [VR])):
-        # unresolved: exactly the two missing targets, from+line+target, sorted by from/line
+        # unresolved: missing bare/path targets plus wrong-folder path-qualified links
         r = run(entry, "unresolved")
         lines = r.stdout.strip().split("\n")
-        check(f"U1/{label} unresolved finds exactly the broken pair",
-              r.returncode == 0 and "(2 unresolved)" in lines[-1]
-              and lines[0] == "Src.md\t2\tMissing One" and lines[1] == "Src.md\t3\tSub/Missing Two",
-              r.stdout[:120] + r.stderr[:60])
-        # template link resolves (lint's rule), Good resolves, so neither appears
-        check(f"U2/{label} resolvable targets absent", "todo" not in r.stdout and "Good" not in r.stdout, r.stdout[:80])
+        check(f"U1/{label} unresolved finds exactly the four broken targets",
+              r.returncode == 0 and "(4 unresolved)" in lines[-1]
+              and lines[:4] == [
+                  "Src.md\t2\tMissing One",
+                  "Src.md\t3\tSub/Missing Two",
+                  "Src.md\t6\tWrong/Good",
+                  "Src.md\t6\tWrong/todo",
+              ],
+              r.stdout[:200] + r.stderr[:60])
+        # valid bare and path-qualified links (including Templates/todo) resolve
+        check(f"U2/{label} resolvable targets absent",
+              all(x not in r.stdout for x in ("\ttodo\n", "\tGood\n", "Folder/Nested", "Templates/todo")),
+              r.stdout[:160])
         r = run(entry, "unresolved", "--jsonl")
         try:
             recs = [json.loads(l) for l in r.stdout.strip().split("\n")]
-            ok = recs[1] == {"from": "Src.md", "line": 2, "target": "Missing One"} and recs[-1]["total"] == 2
+            ok = recs[1] == {"from": "Src.md", "line": 2, "target": "Missing One"} and recs[-1]["total"] == 4
         except Exception:
             ok = False
         check(f"U3/{label} unresolved --jsonl", ok, r.stdout[:120])
+
+        # lint --quick (both indexed and live) flags wrong-folder path-qualified links and passes valid ones
+        for mode, extra in (("indexed", {}), ("live", {"VV_NO_INDEX": "1"})):
+            rl = run(entry, "lint", "--quick", extra_env=extra)
+            out_l = rl.stdout
+            check(f"U4/{label}/{mode} lint --quick checks path-qualified targets",
+                  rl.returncode == 0
+                  and "[[Wrong/Good]]" in out_l and "[[Wrong/todo]]" in out_l
+                  and "[[Folder/Nested]]" not in out_l and "[[Templates/todo]]" not in out_l
+                  and "(4 findings: broken-link=4;" in out_l,
+                  out_l[:240] + rl.stderr[:80])
 
         # templates: stems, sorted
         r = run(entry, "templates")
@@ -104,5 +129,5 @@ try:
 finally:
     shutil.rmtree(tv, ignore_errors=True)
 
-print(f"\n{len(fails)} failures: {fails}" if fails else "\nALL PASS (surface5: 24)")
+print(f"\n{len(fails)} failures: {fails}" if fails else "\nALL PASS (surface5: 28)")
 sys.exit(1 if fails else 0)
