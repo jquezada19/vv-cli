@@ -12,6 +12,53 @@ a different non-zero exit, or a success that becomes a refusal, is MAJOR.
 
 ## [Unreleased]
 
+## [3.4.0] — 2026-12-06
+
+MINOR. No documented exit code moves. Adds multi-line YAML block-list parsing
+for frontmatter queries in both engines, closes every remaining golden
+divergence between the native and python engines (0 recorded divergences),
+wires native `difflib` suggestions into `resolve`, speeds up native scans, and
+fixes path-qualified wikilink checking in `unresolved` and `lint --quick`.
+
+### Added
+
+- **Multi-line YAML block lists in frontmatter queries (`board`, `props`,
+  `tags`).** Indented `- item` lines under an empty-value `key:` are now parsed
+  and joined with `", "` on both engines, without misreading block scalars
+  (`|` / `>`) or nested maps; empty items (`- ""`, `-   `) are skipped rather
+  than terminating the list. Bumps the SQLite index `PARSER_VERSION` from `2`
+  to `3` so existing caches rebuild automatically.
+
+### Changed
+
+- **Every ASCII `not-found:` suggestion is answered natively.** Wired
+  `vrust/src/difflib.rs` into `readpath::resolve` so similarity-ranked
+  `did you mean:` suggestions no longer hand off to python. The golden vector
+  split moves from `141 native / 70 hand-off / 3 divergent` to
+  `159 native / 55 hand-off / 0 divergent`.
+- **Native scan, cache, search, and query performance (byte-for-byte parity).**
+  Single-walk parallel `walk_and_stat` (`File::open` + `f.metadata()`) feeding
+  `cache::links_map_with_disk`; parallel cache rebuild, incremental
+  racily-clean checks, uncached graph scans, and `linkscan` (with fail-closed
+  worker joins); single-pass byte-level `active_links_lines` lexer shared with
+  `linkscan`; streaming `.vvidx` TSV parsing (`Cow` escape/unescape) and
+  chunked SHA-256; targeted backlink candidate filtering with zero-alloc ASCII
+  case-insensitive matching; precomputed ASCII Boyer-Moore-Horspool `search`
+  with single-read bounded top-`k` retention; 1 KB `BufReader`, reused line
+  buffer, and ASCII key fast path in `query.rs`.
+
+### Fixed
+
+- **Closed all 3 remaining golden divergences**
+  (`tests/golden/known-divergences.jsonl` is now empty): `patch` echoes the
+  caller's section selector (`sid`) in confirmation output, and `search`
+  normalises `\r\n` and lone `\r` to `\n` in snippets.
+- **Path-qualified wikilinks in `unresolved` and `lint --quick`.** Targets
+  containing `/` are now checked against exact vault-relative paths (including
+  `Templates/`) in `unresolved` and both indexed and live `lint --quick`,
+  matching `link_matches` instead of passing whenever a matching basename
+  existed in another folder.
+
 ## [3.3.0] — 2026-11-20
 
 MINOR. No documented exit code moves. Several calls that exited 0 are now

@@ -103,8 +103,8 @@ macOS, or GNU/Linux on x86_64 or arm64. Keep the unpacked directory together;
 the `vv` binary finds its Python half (`src/`) and `VERSION` next to itself.
 
 ```console
-tar -xzf vv-3.3.0-aarch64-apple-darwin.tar.gz
-cd vv-3.3.0-aarch64-apple-darwin
+tar -xzf vv-3.4.0-aarch64-apple-darwin.tar.gz
+cd vv-3.4.0-aarch64-apple-darwin
 ./vv --version
 mkdir -p ~/.local/bin && ln -s "$PWD/vv" ~/.local/bin/vv    # symlink it; do not copy it out
 ```
